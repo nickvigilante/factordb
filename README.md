@@ -21,12 +21,15 @@ cargo build --release
 
 # Random 70-digit composites, 60 seconds of ECM each, until stopped.
 ./target/release/factordb forever
+
+# Clear every composite from 20 to 59 digits, smallest first, then stop.
+./target/release/factordb forever --digits 20-59
 ```
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--timeout` | `60` | Seconds of ECM per number before moving on. |
-| `--digits` | `70` | Digit count of the composites requested from factordb. |
+| `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that ECM has not already tried. |
 | `--batch` | `20` | Composites downloaded per request. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
 | `--ecm` | `ecm` | Path to the GMP-ECM binary. |
