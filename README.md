@@ -47,7 +47,7 @@ Each number gets one line of output, `found`, `none` or `skip`, and a row in the
 
 ## Results database
 
-Every number the worker claims is kept in `factordb.sqlite` in the state directory, with its factors in a second table indexed by value.
+Every number the worker claims is kept in `factordb.sqlite` in the state directory, with its factors in a second table indexed by value: one row per distinct factor, marked prime or composite, with an exponent for how many times it divides the number.
 SQLite runs in write-ahead-log mode with serializable transactions, so several worker processes can share one database on a local disk (not a network drive): claiming a number is a single write transaction, and two workers never factor the same one.
 
 | Status | Meaning |
