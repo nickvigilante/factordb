@@ -1,5 +1,6 @@
 mod arith;
 mod bench;
+mod certify;
 mod client;
 mod db;
 mod ecm;
@@ -167,6 +168,25 @@ enum Mode {
         #[arg(long, default_value_t = u64::MAX, hide_default_value = true)]
         limit: u64,
     },
+    /// Prove this many probable primes with an ECPP program and upload the
+    /// certificates. factordb proves PRPs under 300 digits itself; the ones
+    /// left are picked at random from the smallest without a certificate.
+    /// With --dry-run, certificates are kept in the state directory instead.
+    Certify {
+        count: u64,
+        /// Only PRPs at least this long.
+        #[arg(long, default_value_t = 300)]
+        min_digits: u64,
+        /// The program that writes certificates.
+        #[arg(long, value_enum, default_value_t = certify::Generator::Cm)]
+        generator: certify::Generator,
+        /// Path to that program; defaults to its usual name on PATH (`ecpp` for CM).
+        #[arg(long)]
+        program: Option<PathBuf>,
+        /// Hours to spend on one number before moving on.
+        #[arg(long, default_value_t = 2.0)]
+        max_hours: f64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -287,6 +307,22 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Mode::Resubmit { limit } => {
             return resubmit::run(&mut client, &mut open_db()?, *limit, cli.max_quota, cli.dry_run);
+        }
+        Mode::Certify { count, min_digits, generator, program, max_hours } => {
+            if !(max_hours.is_finite() && *max_hours > 0.0 && *max_hours <= 24.0 * 365.0) {
+                bail!("--max-hours must be above 0 and at most a year");
+            }
+            let settings = certify::Settings {
+                count: *count,
+                min_digits: *min_digits,
+                generator: *generator,
+                program: program.clone().unwrap_or_else(|| generator.default_program().into()),
+                timeout: Duration::from_secs_f64(max_hours * 3600.0),
+                work_dir: state.dir().join("certify"),
+                max_quota: cli.max_quota,
+                dry_run: cli.dry_run,
+            };
+            return certify::run(&mut client, &settings);
         }
         Mode::Once { number } => Source::One(number.clone()),
         Mode::Count { count } => Source::Random { limit: Some(*count) },
