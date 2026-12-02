@@ -184,7 +184,8 @@ pub fn run(client: &mut Client, settings: &Settings) -> Result<()> {
             }
         }
     }
-    eprintln!("uploaded {uploaded} certificates, {failed} not certified");
+    let plural = if uploaded == 1 { "" } else { "s" };
+    eprintln!("uploaded {uploaded} certificate{plural}, {failed} not certified");
     Ok(())
 }
 

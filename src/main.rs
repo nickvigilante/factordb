@@ -174,8 +174,10 @@ enum Mode {
     /// With --dry-run, certificates are kept in the state directory instead.
     Certify {
         count: u64,
-        /// Only PRPs at least this long.
-        #[arg(long, default_value_t = 300)]
+        /// Only PRPs at least this long. Others race for the smallest
+        /// uncertified ones: in testing, one at 1369 digits was certified
+        /// elsewhere while this was still proving it.
+        #[arg(long, default_value_t = 1500)]
         min_digits: u64,
         /// The program that writes certificates.
         #[arg(long, value_enum, default_value_t = certify::Generator::Cm)]
