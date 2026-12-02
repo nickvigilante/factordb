@@ -1,4 +1,5 @@
 mod arith;
+mod bench;
 mod client;
 mod db;
 mod ecm;
@@ -18,6 +19,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 use client::{Client, RateLimited};
+use hybrid::Method;
 use pipeline::{Engine, Pipeline, Settings, Source};
 use state::{now, State};
 
@@ -34,13 +36,20 @@ struct Cli {
     #[arg(long, default_value_t = 60, global = true)]
     timeout: u64,
 
-    /// Seconds of GMP-ECM per number before the sieve takes over. ECM finds the
-    /// common small factors quickly; the sieve finishes balanced numbers.
+    /// How to factor: a short GMP-ECM pass then the sieve, or rusqsieve alone,
+    /// which needs no external program. `bench` compares them.
+    #[arg(long, value_enum, default_value_t = Method::Hybrid, global = true)]
+    engine: Method,
+
+    /// Seconds of GMP-ECM per number before the sieve takes over, with
+    /// --engine hybrid. ECM finds the common small factors quickly; the sieve
+    /// finishes balanced numbers.
     #[arg(long, default_value_t = 5.0, global = true)]
     ecm_secs: f64,
 
-    /// Factor one number in this many again with rusqsieve alone and flag any
-    /// disagreement, as a check on both methods. 0 turns the check off.
+    /// Factor one number in this many again with the other engine and flag any
+    /// disagreement, as a check on both. 0 turns the check off, and with
+    /// --engine rusqsieve also removes the need for GMP-ECM.
     #[arg(long, default_value_t = 20, global = true)]
     cross_check: u64,
 
@@ -115,6 +124,22 @@ enum Mode {
         #[arg(long, default_value_t = 20000)]
         max_digits: u64,
     },
+    /// Time the factoring methods on the same composites, reporting nothing.
+    /// Uses --threads, --timeout, --digits and --ecm-secs like a real run.
+    Bench {
+        /// Composites to download from factordb, unless --input is given.
+        #[arg(default_value_t = 30)]
+        count: usize,
+        /// Read the numbers from this file, one decimal per line, instead of downloading.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Save the downloaded numbers here, so other machines can time the same set.
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// Methods to compare.
+        #[arg(long, value_delimiter = ',', default_value = "hybrid,rusqsieve")]
+        methods: Vec<Method>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -149,6 +174,34 @@ fn run(cli: &Cli) -> Result<()> {
                 state.dir().join("lockout.json").display()
             );
         }
+    }
+
+    let new_engine = |method: Method, check_every: u64| {
+        hybrid::Hybrid::new(
+            method,
+            cli.ecm.clone(),
+            Duration::from_secs_f64(cli.ecm_secs.max(0.0)),
+            check_every,
+            Duration::from_secs(cli.timeout),
+        )
+    };
+
+    // A benchmark reports nothing, so it needs no token.
+    if let Mode::Bench { count, input, save, methods } = &cli.mode {
+        let numbers = match input {
+            Some(path) => bench::load(path)?,
+            None => {
+                let mut client = Client::new(state.clone(), None)?;
+                client.ensure_quota(cli.max_quota)?;
+                bench::fetch(&mut client, cli.digits.min, cli.digits.max, *count)?
+            }
+        };
+        if let Some(path) = save {
+            bench::save(path, &numbers)?;
+            eprintln!("saved the numbers to {}", path.display());
+        }
+        let engines: Vec<_> = methods.iter().map(|&m| new_engine(m, 0)).collect();
+        return bench::run(&numbers, &engines, cli.threads, Duration::from_secs(cli.timeout));
     }
 
     let token = if cli.anonymous {
@@ -189,6 +242,7 @@ fn run(cli: &Cli) -> Result<()> {
         Mode::Once { number } => Source::One(number.clone()),
         Mode::Count { count } => Source::Random { limit: Some(*count) },
         Mode::Forever => Source::Random { limit: None },
+        Mode::Bench { .. } => unreachable!("handled before the token check"),
     };
 
     let settings = Settings {
@@ -199,17 +253,12 @@ fn run(cli: &Cli) -> Result<()> {
         batch: cli.batch,
         max_quota: cli.max_quota,
         dry_run: cli.dry_run,
-        engine_name: hybrid::NAME,
+        engine_name: cli.engine.name(),
         retain: Duration::from_secs_f64(cli.retain_hours.max(0.0) * 3600.0),
     };
     let db = db::Db::open(&state.dir().join("factordb.sqlite"), cli.max_db_mb.max(1) * 1_000_000)?;
-    let hybrid = hybrid::Hybrid::new(
-        cli.ecm.clone(),
-        Duration::from_secs_f64(cli.ecm_secs.max(0.0)),
-        cli.cross_check,
-        Duration::from_secs(cli.timeout),
-    );
-    let engine: Engine = Arc::new(move |n, deadline| hybrid.factor(n, deadline));
+    let factorer = new_engine(cli.engine, cli.cross_check);
+    let engine: Engine = Arc::new(move |n, deadline| factorer.factor(n, deadline));
     Pipeline::new(client, db, settings)?.run(source, engine)
 }
 

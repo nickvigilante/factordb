@@ -6,7 +6,8 @@ It can also ask factordb to prove probable primes and to test untested numbers.
 ## Requirements
 
 - Rust (stable) to build.
-- GMP-ECM on `PATH`, or passed with `--ecm`. On macOS: `brew install gmp-ecm`; on Debian or Ubuntu: `apt install gmp-ecm`.
+- GMP-ECM on `PATH`, or passed with `--ecm`, for the default `hybrid` engine. On macOS: `brew install gmp-ecm`; on Debian or Ubuntu: `apt install gmp-ecm`.
+  With `--engine rusqsieve --cross-check 0` nothing outside the binary is needed.
 
 ## Usage
 
@@ -29,8 +30,9 @@ cargo build --release
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--timeout` | `60` | Seconds per number, ECM and sieve together, before moving on. |
-| `--ecm-secs` | `5` | Seconds of GMP-ECM per number before the sieve takes over. |
-| `--cross-check` | `20` | Factor one number in this many again with rusqsieve alone, and flag any disagreement instead of reporting. `0` turns it off. |
+| `--engine` | `hybrid` | `hybrid`: a short GMP-ECM pass, then rusqsieve's sieve. `rusqsieve`: rusqsieve alone. See [Choosing an engine](#choosing-an-engine). |
+| `--ecm-secs` | `5` | Seconds of GMP-ECM per number before the sieve takes over, with the `hybrid` engine. |
+| `--cross-check` | `20` | Factor one number in this many again with the other engine, and flag any disagreement instead of reporting. `0` turns it off. |
 | `--threads` | `1` | Numbers to factor at the same time, each on its own thread. Requests still go one at a time (see [How it works](#how-it-works)). |
 | `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that has not already been tried. |
 | `--batch` | `20` | Composites downloaded per request. |
@@ -44,6 +46,28 @@ cargo build --release
 | `--anonymous` | off | Report without credit instead of requiring a token (see [Credit](#credit)). |
 
 Each number gets one line of output, `found`, `none` or `skip`, and a row in the results database.
+
+## Choosing an engine
+
+The `hybrid` engine is faster on numbers with a small factor, which ECM finds in under a second; the `rusqsieve` engine sends nearly every number through its sieve, which costs the same for every number of a given size, and needs no external program.
+Both finish balanced numbers that ECM alone would time out on.
+Which is faster overall depends on the machine, so `bench` times them on the same composites without reporting anything or touching the database:
+
+```bash
+# Download 30 composites, save them, and time both engines with 4 threads.
+./target/release/factordb bench 30 --threads 4 --timeout 120 --save corpus.txt
+
+# Time the same numbers on another machine.
+./target/release/factordb bench --input corpus.txt --threads 16 --timeout 120
+```
+
+It prints how many numbers each engine solved, wall and CPU time, the median, 90th-percentile and slowest number, the throughput, and whether the two engines agreed on every factorization.
+On an M3 Pro with 4 threads, on 30 random 70-digit composites:
+
+| Engine | Solved | Wall | Median | 90th percentile | Solved per minute |
+| --- | --- | --- | --- | --- | --- |
+| `hybrid` | 30/30 | 55 s | 0.75 s | 23.8 s | 32.6 |
+| `rusqsieve` | 30/30 | 100 s | 17.3 s | 21.3 s | 18.1 |
 
 ## Results database
 
