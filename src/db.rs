@@ -99,6 +99,13 @@ fn hardest_digits(factors: &[Factor]) -> usize {
     sizes.iter().rev().nth(1).copied().unwrap_or(0)
 }
 
+/// A number factored but not yet reported to factordb.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreported {
+    pub id: u64,
+    pub factors: Vec<String>,
+}
+
 /// Numbers of one size whose hardest factor had one size.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatRow {
@@ -313,6 +320,31 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Numbers factored but never reported, oldest first, with their factors in
+    /// increasing order. Only rows unchanged since `before_ms`, so a running
+    /// worker's result, which it reports seconds after recording, is left to it.
+    pub fn unreported(&self, before_ms: u64, limit: u64) -> Result<Vec<Unreported>> {
+        let mut numbers = self.conn.prepare(
+            "SELECT id FROM numbers WHERE status = ?1 AND modified < ?2 ORDER BY modified, id LIMIT ?3",
+        )?;
+        let ids: Vec<i64> = numbers
+            .query_map(
+                params![Status::Factored.as_str(), before_ms as i64, limit.min(i64::MAX as u64) as i64],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut factors =
+            self.conn.prepare("SELECT factor FROM factors WHERE number_id = ?1 ORDER BY length(factor), factor")?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let values: Vec<String> = factors.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            if !values.is_empty() {
+                out.push(Unreported { id: id as u64, factors: values });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn mark_submitted(&mut self, id: u64, credited: u64, now_ms: u64) -> Result<()> {
         self.conn.execute(
             "UPDATE numbers SET status = ?2, credited = ?3, modified = ?4 WHERE id = ?1",
@@ -502,6 +534,26 @@ mod tests {
             seconds,
         };
         assert_eq!(db.stats().unwrap(), [row(0, 1, 60.0), row(2, 2, 2.0)]);
+    }
+
+    #[test]
+    fn unreported_lists_only_old_factored_rows() {
+        let mut db = temp_db("unreported", 10_000_000);
+        for id in 1..=5 {
+            db.claim(&number(id, 60), true, 0).unwrap();
+        }
+        finish(&mut db, 1, Status::Factored, 1_000);
+        finish(&mut db, 2, Status::Factored, 2_000);
+        finish(&mut db, 3, Status::Flagged, 1_000);
+        finish(&mut db, 4, Status::Factored, 1_000);
+        db.mark_submitted(4, 0, 1_000).unwrap();
+        // Recorded just now, so a running worker is still reporting it.
+        finish(&mut db, 5, Status::Factored, 9_000);
+
+        let rows = db.unreported(5_000, 100).unwrap();
+        let factors = vec!["7".to_string(), "143".to_string()];
+        assert_eq!(rows, [Unreported { id: 1, factors: factors.clone() }, Unreported { id: 2, factors }]);
+        assert_eq!(db.unreported(5_000, 1).unwrap().len(), 1);
     }
 
     #[test]

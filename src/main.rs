@@ -6,6 +6,7 @@ mod ecm;
 mod hybrid;
 mod pipeline;
 mod primality;
+mod resubmit;
 mod siqs;
 mod state;
 mod token;
@@ -158,6 +159,14 @@ enum Mode {
     /// numbers finished so far, by number size, and the ECM target that would
     /// have been fastest on them.
     Stats,
+    /// Report factors found earlier but never sent, such as after a run was
+    /// stopped between factoring and reporting, or one made with --dry-run.
+    /// With --dry-run, only lists them.
+    Resubmit {
+        /// Report at most this many numbers, oldest first.
+        #[arg(long, default_value_t = u64::MAX, hide_default_value = true)]
+        limit: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -274,6 +283,9 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Mode::Unknown { count, max_digits } => {
             return primality::test_unknown(&mut client, &state, *count, *max_digits, cli.max_quota);
+        }
+        Mode::Resubmit { limit } => {
+            return resubmit::run(&mut client, &mut open_db()?, *limit, cli.max_quota, cli.dry_run);
         }
         Mode::Once { number } => Source::One(number.clone()),
         Mode::Count { count } => Source::Random { limit: Some(*count) },
