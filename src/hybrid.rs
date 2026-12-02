@@ -23,6 +23,7 @@ use crate::ecm::{self, Factorization};
 use crate::pipeline::Found;
 use crate::siqs;
 use crate::state::{CrossCheck, Verdict};
+use crate::tuning;
 
 /// How a number is factored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -52,10 +53,27 @@ impl Method {
     }
 }
 
+/// How long the hybrid engine's GMP-ECM pass may run before the sieve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EcmTime {
+    Fixed(Duration),
+    /// This share of the sieve's predicted time for a number of that size.
+    Auto { fraction: f64 },
+}
+
+impl EcmTime {
+    pub fn for_number(self, n: &BigUint) -> Duration {
+        match self {
+            EcmTime::Fixed(time) => time,
+            EcmTime::Auto { fraction } => tuning::ecm_time(n.to_string().len() as u32, fraction),
+        }
+    }
+}
+
 pub struct Hybrid {
     pub method: Method,
     pub ecm: PathBuf,
-    pub ecm_budget: Duration,
+    pub ecm_budget: EcmTime,
     /// Cross-check one number in this many; 0 turns the check off.
     pub check_every: u64,
     /// The cross-check's own time limit, separate from the number's.
@@ -64,7 +82,7 @@ pub struct Hybrid {
 }
 
 impl Hybrid {
-    pub fn new(method: Method, ecm: PathBuf, ecm_budget: Duration, check_every: u64, check_timeout: Duration) -> Self {
+    pub fn new(method: Method, ecm: PathBuf, ecm_budget: EcmTime, check_every: u64, check_timeout: Duration) -> Self {
         Self { method, ecm, ecm_budget, check_every, check_timeout, jobs: AtomicU64::new(0) }
     }
 
@@ -84,7 +102,7 @@ impl Hybrid {
         if method == Method::Rusqsieve {
             return Ok(siqs::factor(n, deadline, true));
         }
-        let ecm_deadline = deadline.min(Instant::now() + self.ecm_budget);
+        let ecm_deadline = Instant::now().checked_add(self.ecm_budget.for_number(n)).map_or(deadline, |t| t.min(deadline));
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;
         let mut factorization = Factorization { primes: after_ecm.primes, composites: vec![] };
         for composite in after_ecm.composites {
@@ -159,7 +177,8 @@ mod tests {
         let n = big("100000000000031") * big("100000000000067");
         let mut main = Factorization { primes: vec![], composites: vec![n.clone()] };
         // The rusqsieve method needs no GMP-ECM binary, so this runs anywhere.
-        let engine = Hybrid::new(Method::Rusqsieve, PathBuf::from("ecm"), Duration::ZERO, 0, Duration::ZERO);
+        let engine =
+            Hybrid::new(Method::Rusqsieve, PathBuf::from("ecm"), EcmTime::Fixed(Duration::ZERO), 0, Duration::ZERO);
         let other = engine.factor_with(Method::Rusqsieve, &n, Instant::now() + Duration::from_secs(30)).unwrap();
         let check = settle(&n, &mut main, other, 0.0);
         assert_eq!(check.verdict, Verdict::Inconclusive);
@@ -168,7 +187,9 @@ mod tests {
 
     #[test]
     fn samples_every_nth_number() {
-        let new = |every| Hybrid::new(Method::Hybrid, PathBuf::from("ecm"), Duration::ZERO, every, Duration::ZERO);
+        let new = |every| {
+            Hybrid::new(Method::Hybrid, PathBuf::from("ecm"), EcmTime::Fixed(Duration::ZERO), every, Duration::ZERO)
+        };
         let hybrid = new(3);
         let picks: Vec<bool> = (0..6).map(|_| hybrid.sampled()).collect();
         assert_eq!(picks, [false, false, true, false, false, true]);

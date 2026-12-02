@@ -197,7 +197,8 @@ mod tests {
     #[test]
     fn benchmarks_rusqsieve() {
         let numbers = vec![big("1001"), big("100000000000031") * big("100000000000067")];
-        let engine = Hybrid::new(Method::Rusqsieve, "ecm".into(), Duration::ZERO, 0, Duration::ZERO);
+        let engine =
+            Hybrid::new(Method::Rusqsieve, "ecm".into(), crate::hybrid::EcmTime::Fixed(Duration::ZERO), 0, Duration::ZERO);
         let run = run_one(&engine, &numbers, 2, Duration::from_secs(30)).unwrap();
         assert_eq!(run.solved(), 2);
         let text = summary(&[run], &numbers, 2);
