@@ -77,7 +77,7 @@ SQLite runs in write-ahead-log mode with serializable transactions, so several w
 | Status | Meaning |
 | --- | --- |
 | `queued` | Claimed, waiting for or being factored. |
-| `factored` | Factored but not reported: a dry run, or the report failed, so the factors are not lost. |
+| `factored` | Factored but not reported: a dry run, or the report failed, so the factors are not lost. `factordb resubmit` reports them. |
 | `submitted` | Reported to factordb. |
 | `no_factor` | Ran for the whole timeout without a factor; skipped later unless the timeout is raised. |
 | `flagged` | The cross-check disagreed and nothing was reported. Kept for review. |
@@ -86,6 +86,10 @@ SQLite runs in write-ahead-log mode with serializable transactions, so several w
 At startup and every 10 minutes the worker deletes `submitted` and `cancelled` rows older than `--retain-hours`, and cancels `queued` claims older than any number could take to finish.
 If the database is still over `--max-db-mb`, it deletes every `submitted` and `cancelled` row, then the oldest `no_factor` rows, until it is back under 90% of the limit; forgetting a `no_factor` result only means the number may be tried again.
 If that is not enough the run stops with an error, and SQLite itself refuses to grow the file past 125% of the limit in case trimming ever falls behind.
+
+A run stopped between finding factors and reporting them, by a 429, a crash or a restarted container, leaves those numbers `factored`, and cleanup never deletes them.
+`factordb resubmit` reports them oldest first through the same rate-limited client, skipping `flagged` numbers and anything recorded in the last 5 minutes, which a running worker may still be reporting; with `--dry-run` it only lists them, and `--limit N` caps how many it sends.
+It also sends the results of earlier `--dry-run` runs, so run it with `--dry-run` first if those should stay unreported.
 
 ```bash
 sqlite3 ~/.local/state/factordb/factordb.sqlite \
