@@ -49,25 +49,27 @@ Each number gets one line of output, `found`, `none` or `skip`, and a row in the
 
 ## Choosing an engine
 
-The `hybrid` engine is faster on numbers with a small factor, which ECM finds in under a second; the `rusqsieve` engine sends nearly every number through its sieve, which costs the same for every number of a given size, and needs no external program.
+The `hybrid` engine is faster on numbers with a small factor, which GMP-ECM finds in under a second; the `rusqsieve` engine sends nearly every number through its sieve, which costs the same for every number of a given size, and needs no external program.
 Both finish balanced numbers that ECM alone would time out on.
-Which is faster overall depends on the machine, so `bench` times them on the same composites without reporting anything or touching the database:
+`bench` times them on the same composites without reporting anything or touching the database, and [`bench/`](bench/README.md) has fixed sets of 60-, 70- and 80-digit composites for comparing machines and settings:
 
 ```bash
-# Download 30 composites, save them, and time both engines with 4 threads.
-./target/release/factordb bench 30 --threads 4 --timeout 120 --save corpus.txt
+# Time both engines on the saved 70-digit set with 8 threads.
+./target/release/factordb bench --input bench/composites-70.txt --threads 8 --timeout 150
 
-# Time the same numbers on another machine.
-./target/release/factordb bench --input corpus.txt --threads 16 --timeout 120
+# Or download 30 fresh composites, save them, and time them.
+./target/release/factordb bench 30 --digits 75 --threads 8 --timeout 150 --save corpus.txt
 ```
 
 It prints how many numbers each engine solved, wall and CPU time, the median, 90th-percentile and slowest number, the throughput, and whether the two engines agreed on every factorization.
-On an M3 Pro with 4 threads, on 30 random 70-digit composites:
+On an M3 Pro with 8 threads the hybrid was faster at every size, solving 348, 54–60 and 3.6 numbers per minute at 60, 70 and 80 digits, against 267, 27 and 2.3 for `rusqsieve`; [`bench/README.md`](bench/README.md) has the details.
 
-| Engine | Solved | Wall | Median | 90th percentile | Solved per minute |
-| --- | --- | --- | --- | --- | --- |
-| `hybrid` | 30/30 | 55 s | 0.75 s | 23.8 s | 32.6 |
-| `rusqsieve` | 30/30 | 100 s | 17.3 s | 21.3 s | 18.1 |
+### How long ECM runs
+
+With `--ecm-secs auto`, the default, the hybrid gives GMP-ECM 30% (`--ecm-fraction`) of the time the sieve is predicted to need for a number of that size: about 0.6 s at 60 digits, 5 s at 70 and 50 s at 80 on an M3 Pro.
+At startup the worker sieves a fixed test number for about a second and scales those times by how much slower the machine is, printing the result as `--sieve-slowdown`; an i7-6700 measured 2.17.
+Set `--timeout` to cover ECM and the sieve together with room to spare: a balanced 70-digit number needs about 23 s on an M3 Pro and 50 s on the i7-6700, more when threads share cores, so 150 s suits 70 digits on slower machines.
+`factordb stats` shows how big the factors of finished numbers turned out to be and which ECM depth would have been fastest on them.
 
 ## Results database
 
