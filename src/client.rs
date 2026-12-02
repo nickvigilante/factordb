@@ -42,6 +42,23 @@ pub struct Quota {
 }
 
 impl Quota {
+    /// Every budget's use and cap, for a log line.
+    pub fn describe(&self) -> String {
+        format!(
+            "new numbers {}/{}, processing time {:.1}/{:.0} s, bandwidth {:.1}/{:.0} MB, \
+             background proof time {:.1}/{:.0} s; resets in {} min",
+            self.ids_used,
+            self.ids_cap,
+            self.wall_used_ms as f64 / 1e3,
+            self.wall_cap_ms as f64 / 1e3,
+            self.bytes_used as f64 / 1e6,
+            self.bytes_cap as f64 / 1e6,
+            self.check_used_ms as f64 / 1e3,
+            self.check_cap_ms as f64 / 1e3,
+            self.reset_secs.div_ceil(60)
+        )
+    }
+
     /// The most-used budget and the fraction of it already spent.
     pub fn tightest(&self) -> (&'static str, f64) {
         [
@@ -137,11 +154,55 @@ fn credited_count(response: &Value) -> u64 {
     }
 }
 
+/// What requests consumed, summed from factordb's `X-Fdb-Resources` header.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    pub requests: u64,
+    pub ids: u64,
+    pub time_ms: u64,
+    pub bytes: u64,
+    pub bg_ms: u64,
+}
+
+impl Usage {
+    /// Parses `ids=1, time_ms=12, bytes=345, bg_ms=0`; unknown or malformed
+    /// fields are skipped, since the header is informational.
+    fn from_header(header: &str) -> Self {
+        let mut usage = Usage { requests: 1, ..Usage::default() };
+        for field in header.split(',') {
+            let Some((key, value)) = field.trim().split_once('=') else { continue };
+            let Ok(value) = value.trim().parse::<u64>() else { continue };
+            match key.trim() {
+                "ids" => usage.ids = value,
+                "time_ms" => usage.time_ms = value,
+                "bytes" => usage.bytes = value,
+                "bg_ms" => usage.bg_ms = value,
+                _ => {}
+            }
+        }
+        usage
+    }
+
+    fn add(&mut self, other: Usage) {
+        self.requests += other.requests;
+        self.ids += other.ids;
+        self.time_ms += other.time_ms;
+        self.bytes += other.bytes;
+        self.bg_ms += other.bg_ms;
+    }
+}
+
 pub struct Client {
     http: Http,
     state: State,
     token: Option<String>,
     last_request: Option<Instant>,
+    started: Instant,
+    /// Per RPC method.
+    usage: std::collections::BTreeMap<String, Usage>,
+    reports: u64,
+    /// New numbers factordb said reports created, from `created_ids`.
+    created_by_reports: u64,
 }
 
 impl Client {
@@ -154,7 +215,49 @@ impl Client {
             ))
             .timeout(Duration::from_secs(60))
             .build()?;
-        Ok(Self { http, state, token, last_request: None })
+        Ok(Self {
+            http,
+            state,
+            token,
+            last_request: None,
+            started: Instant::now(),
+            usage: Default::default(),
+            reports: 0,
+            created_by_reports: 0,
+        })
+    }
+
+    /// What the reports so far cost factordb, and what every request cost, so
+    /// the binding limit shows: the request rate, or a quota budget. `None`
+    /// before the first report.
+    pub fn usage_summary(&self) -> Option<String> {
+        if self.reports == 0 {
+            return None;
+        }
+        let minutes = self.started.elapsed().as_secs_f64() / 60.0;
+        let reports = self.usage.get("report_factors").copied().unwrap_or_default();
+        let mut all = Usage::default();
+        for usage in self.usage.values() {
+            all.add(*usage);
+        }
+        let per = |x: u64| x as f64 / self.reports as f64;
+        Some(format!(
+            "api usage over {minutes:.1} min: {} reports, {:.1}/min; per report {:.2} new numbers \
+             ({:.2} by the header), {:.1} ms server time; all {} requests: {:.1}/min, {} new numbers \
+             ({:.0} per 30 min), {:.1} s server time ({:.0} s per 30 min), {:.1} MB",
+            self.reports,
+            self.reports as f64 / minutes,
+            per(self.created_by_reports),
+            per(reports.ids),
+            per(reports.time_ms),
+            all.requests,
+            all.requests as f64 / minutes,
+            all.ids,
+            all.ids as f64 / minutes * 30.0,
+            all.time_ms as f64 / 1e3,
+            all.time_ms as f64 / 1e3 / minutes * 30.0,
+            all.bytes as f64 / 1e6,
+        ))
     }
 
     pub fn has_token(&self) -> bool {
@@ -175,6 +278,12 @@ impl Client {
         let response = request.send();
         self.last_request = Some(Instant::now());
         let response = response.with_context(|| format!("{method} request failed"))?;
+        let usage = response
+            .headers()
+            .get("x-fdb-resources")
+            .and_then(|h| h.to_str().ok())
+            .map_or(Usage { requests: 1, ..Usage::default() }, Usage::from_header);
+        self.usage.entry(method.to_string()).or_default().add(usage);
 
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             self.state.record_lockout(now(), &format!("HTTP 429 on {method}"))?;
@@ -199,8 +308,9 @@ impl Client {
         Ok(serde_json::from_value(self.call("quota_status", json!({}))?)?)
     }
 
-    /// Fails once any budget is at least `max_fraction` used.
-    pub fn ensure_quota(&mut self, max_fraction: f64) -> Result<()> {
+    /// Fails once any budget is at least `max_fraction` used; otherwise
+    /// returns the quota, so callers can log it.
+    pub fn ensure_quota(&mut self, max_fraction: f64) -> Result<Quota> {
         let quota = self.quota()?;
         let (name, fraction) = quota.tightest();
         if fraction >= max_fraction {
@@ -210,7 +320,7 @@ impl Client {
                 quota.reset_secs.div_ceil(60)
             );
         }
-        Ok(())
+        Ok(quota)
     }
 
     /// PRPs that factordb's own N-1, N+1 or combined test may be able to prove.
@@ -286,6 +396,8 @@ impl Client {
             "report_factors",
             json!({"target": {"id": id}, "factors": factors, "credit": credit}),
         )?;
+        self.reports += 1;
+        self.created_by_reports += response.get("created_ids").and_then(Value::as_array).map_or(0, |ids| ids.len() as u64);
         Ok(credited_count(&response))
     }
 }
@@ -293,6 +405,18 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_the_resources_header() {
+        let usage = Usage::from_header("ids=2, time_ms=13, bytes=345, bg_ms=0");
+        assert_eq!(usage, Usage { requests: 1, ids: 2, time_ms: 13, bytes: 345, bg_ms: 0 });
+        // Unknown fields, junk and missing fields are tolerated.
+        let odd = Usage::from_header("time_ms=7,new=3, ids=x ,garbage");
+        assert_eq!(odd, Usage { requests: 1, time_ms: 7, ..Usage::default() });
+        let mut total = usage;
+        total.add(odd);
+        assert_eq!((total.requests, total.time_ms, total.ids), (2, 20, 2));
+    }
 
     #[test]
     fn parses_quota_status() {

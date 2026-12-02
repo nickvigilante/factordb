@@ -275,7 +275,8 @@ fn run(cli: &Cli) -> Result<()> {
             account.login.as_deref().unwrap_or("(no login name returned)")
         );
     }
-    client.ensure_quota(cli.max_quota)?;
+    // The caps depend on the token, so log them: they bound the run's speed.
+    eprintln!("quota: {}", client.ensure_quota(cli.max_quota)?.describe());
 
     let source = match &cli.mode {
         Mode::Prove { count, max_digits } => {

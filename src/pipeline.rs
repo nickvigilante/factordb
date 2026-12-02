@@ -111,6 +111,9 @@ impl Pipeline {
                 report.bytes as f64 / 1e6
             );
         }
+        if let Some(summary) = self.client.usage_summary() {
+            eprintln!("{summary}");
+        }
         Ok(())
     }
 
@@ -166,6 +169,9 @@ impl Pipeline {
             if let Err(e) = self.db.cancel(ids, now_ms()) {
                 eprintln!("warning: could not release unfinished claims: {e:#}");
             }
+        }
+        if let Some(summary) = self.client.usage_summary() {
+            eprintln!("{summary}");
         }
         drained
     }

@@ -52,6 +52,9 @@ pub fn run(client: &mut Client, db: &mut Db, limit: u64, max_quota: f64, dry_run
         eprintln!("--dry-run: reported nothing");
     } else {
         eprintln!("reported {} of them, {credited_total} factors credited", rows.len());
+        if let Some(summary) = client.usage_summary() {
+            eprintln!("{summary}");
+        }
     }
     Ok(())
 }
