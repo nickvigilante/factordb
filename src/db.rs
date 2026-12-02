@@ -68,10 +68,46 @@ CREATE TABLE IF NOT EXISTS factors (
     PRIMARY KEY (number_id, factor)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS factors_by_value ON factors (factor);
+
+-- For tuning how much ECM to run before the sieve: per number size, how big the
+-- hardest factor was and how long those numbers took. The hardest factor is the
+-- second-largest prime, the last one ECM must find before what is left is prime.
+-- Never pruned: it has at most one row per number size, factor size and engine.
+CREATE TABLE IF NOT EXISTS factor_stats (
+    digits          INTEGER NOT NULL,
+    hardest_digits  INTEGER NOT NULL,  -- 0 when not fully factored
+    engine          TEXT    NOT NULL,
+    count           INTEGER NOT NULL,
+    seconds         REAL    NOT NULL,  -- total
+    PRIMARY KEY (digits, hardest_digits, engine)
+) WITHOUT ROWID;
 ";
 
-/// Bumped whenever the schema changes; see `migrate`.
-const SCHEMA_VERSION: i64 = 1;
+/// Bumped whenever the schema changes; see `migrate`. Version 2 added
+/// `factor_stats`, which `SCHEMA` creates on its own.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Digits of the second-largest prime, counting repeats, or 0 when a factor is
+/// still composite.
+fn hardest_digits(factors: &[Factor]) -> usize {
+    if factors.is_empty() || factors.iter().any(|f| !f.prime) {
+        return 0;
+    }
+    let mut sizes: Vec<usize> =
+        factors.iter().flat_map(|f| std::iter::repeat_n(f.value.len(), f.exponent as usize)).collect();
+    sizes.sort_unstable();
+    sizes.iter().rev().nth(1).copied().unwrap_or(0)
+}
+
+/// Numbers of one size whose hardest factor had one size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatRow {
+    pub digits: u32,
+    pub hardest_digits: u32,
+    pub engine: String,
+    pub count: u64,
+    pub seconds: f64,
+}
 
 /// One distinct factor of a number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,8 +285,32 @@ impl Db {
                 insert.execute(params![id as i64, factor.value, factor.prime, factor.exponent])?;
             }
         }
+        tx.execute(
+            "INSERT INTO factor_stats (digits, hardest_digits, engine, count, seconds)
+             SELECT digits, ?2, engine, 1, ?3 FROM numbers WHERE id = ?1
+             ON CONFLICT (digits, hardest_digits, engine) DO UPDATE SET
+                 count = count + 1, seconds = seconds + excluded.seconds",
+            params![id as i64, hardest_digits(result.factors) as i64, result.seconds],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn stats(&self) -> Result<Vec<StatRow>> {
+        let mut query = self.conn.prepare(
+            "SELECT digits, hardest_digits, engine, count, seconds FROM factor_stats
+             ORDER BY engine, digits, hardest_digits",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(StatRow {
+                digits: row.get(0)?,
+                hardest_digits: row.get(1)?,
+                engine: row.get(2)?,
+                count: row.get::<_, i64>(3)? as u64,
+                seconds: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn mark_submitted(&mut self, id: u64, credited: u64, now_ms: u64) -> Result<()> {
@@ -419,6 +479,32 @@ mod tests {
     }
 
     #[test]
+    fn stats_keep_the_hardest_factor_size_and_outlive_cleanup() {
+        let mut db = temp_db("stats", 10_000_000);
+        // `number` is 1001 (4 digits) = 7 * 11 * 13; the hardest factor, 11, has 2 digits.
+        let factors = ["7", "11", "13"].map(|p| Factor { value: p.into(), prime: true, exponent: 1 });
+        for id in [1, 2] {
+            db.claim(&number(id, 60), true, 0).unwrap();
+            let done = Finished { status: Status::Factored, factors: &factors, seconds: 1.0, cross_check: None };
+            db.record(id, &done, 0).unwrap();
+            db.mark_submitted(id, 0, 0).unwrap();
+        }
+        db.claim(&number(3, 60), true, 0).unwrap();
+        let none = Finished { status: Status::NoFactor, factors: &[], seconds: 60.0, cross_check: None };
+        db.record(3, &none, 0).unwrap();
+
+        db.cleanup(10 * 3_600_000, Duration::from_secs(3600), Duration::from_secs(3600)).unwrap();
+        let row = |hardest_digits, count, seconds| StatRow {
+            digits: 4,
+            hardest_digits,
+            engine: "hybrid".into(),
+            count,
+            seconds,
+        };
+        assert_eq!(db.stats().unwrap(), [row(0, 1, 60.0), row(2, 2, 2.0)]);
+    }
+
+    #[test]
     fn exponents_are_stored() {
         let mut db = temp_db("exponent", 10_000_000);
         db.claim(&number(1, 60), true, 0).unwrap();
@@ -449,6 +535,16 @@ mod tests {
         assert_eq!(exponent, 1);
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn hardest_factor_is_the_second_largest_prime() {
+        let f = |value: &str, prime, exponent| Factor { value: value.into(), prime, exponent };
+        assert_eq!(hardest_digits(&[f("7", true, 1), f("1009", true, 1), f("100003", true, 1)]), 4);
+        // A repeated largest prime is its own second-largest.
+        assert_eq!(hardest_digits(&[f("7", true, 1), f("1009", true, 2)]), 4);
+        assert_eq!(hardest_digits(&[f("7", true, 1), f("143", false, 1)]), 0);
+        assert_eq!(hardest_digits(&[]), 0);
     }
 
     #[test]

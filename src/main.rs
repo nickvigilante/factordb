@@ -9,6 +9,7 @@ mod primality;
 mod siqs;
 mod state;
 mod token;
+mod tuning;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -42,10 +43,16 @@ struct Cli {
     engine: Method,
 
     /// Seconds of GMP-ECM per number before the sieve takes over, with
-    /// --engine hybrid. ECM finds the common small factors quickly; the sieve
-    /// finishes balanced numbers.
-    #[arg(long, default_value_t = 5.0, global = true)]
-    ecm_secs: f64,
+    /// --engine hybrid, or `auto` for --ecm-fraction of the sieve's predicted
+    /// time for a number of that size. ECM finds the common small factors
+    /// quickly; the sieve finishes balanced numbers.
+    #[arg(long, default_value = "auto", value_parser = parse_ecm_secs, global = true)]
+    ecm_secs: EcmSecs,
+
+    /// With --ecm-secs auto, the share of the sieve's predicted time to spend
+    /// on ECM first.
+    #[arg(long, default_value_t = 0.3, global = true)]
+    ecm_fraction: f64,
 
     /// Factor one number in this many again with the other engine and flag any
     /// disagreement, as a check on both. 0 turns the check off, and with
@@ -140,6 +147,10 @@ enum Mode {
         #[arg(long, value_delimiter = ',', default_value = "hybrid,rusqsieve")]
         methods: Vec<Method>,
     },
+    /// Show how big the hardest factor (the second-largest prime) was in the
+    /// numbers finished so far, by number size, and the ECM target that would
+    /// have been fastest on them.
+    Stats,
 }
 
 fn main() -> ExitCode {
@@ -162,6 +173,13 @@ fn run(cli: &Cli) -> Result<()> {
         Some(dir) => dir.clone(),
         None => State::default_dir()?,
     })?;
+    let open_db = || db::Db::open(&state.dir().join("factordb.sqlite"), cli.max_db_mb.max(1) * 1_000_000);
+
+    // Reads only the local database.
+    if let Mode::Stats = cli.mode {
+        print!("{}", stats_report(&open_db()?.stats()?));
+        return Ok(());
+    }
 
     if let Some((secs, reason)) = state.lockout_remaining(now())? {
         if cli.force {
@@ -180,7 +198,10 @@ fn run(cli: &Cli) -> Result<()> {
         hybrid::Hybrid::new(
             method,
             cli.ecm.clone(),
-            Duration::from_secs_f64(cli.ecm_secs.max(0.0)),
+            match cli.ecm_secs {
+                EcmSecs::Fixed(secs) => hybrid::EcmTime::Fixed(Duration::from_secs_f64(secs)),
+                EcmSecs::Auto => hybrid::EcmTime::Auto { fraction: cli.ecm_fraction.max(0.0) },
+            },
             check_every,
             Duration::from_secs(cli.timeout),
         )
@@ -242,7 +263,7 @@ fn run(cli: &Cli) -> Result<()> {
         Mode::Once { number } => Source::One(number.clone()),
         Mode::Count { count } => Source::Random { limit: Some(*count) },
         Mode::Forever => Source::Random { limit: None },
-        Mode::Bench { .. } => unreachable!("handled before the token check"),
+        Mode::Bench { .. } | Mode::Stats => unreachable!("handled before the token check"),
     };
 
     let settings = Settings {
@@ -256,10 +277,81 @@ fn run(cli: &Cli) -> Result<()> {
         engine_name: cli.engine.name(),
         retain: Duration::from_secs_f64(cli.retain_hours.max(0.0) * 3600.0),
     };
-    let db = db::Db::open(&state.dir().join("factordb.sqlite"), cli.max_db_mb.max(1) * 1_000_000)?;
+    let db = open_db()?;
     let factorer = new_engine(cli.engine, cli.cross_check);
     let engine: Engine = Arc::new(move |n, deadline| factorer.factor(n, deadline));
     Pipeline::new(client, db, settings)?.run(source, engine)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum EcmSecs {
+    Auto,
+    Fixed(f64),
+}
+
+fn parse_ecm_secs(s: &str) -> std::result::Result<EcmSecs, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(EcmSecs::Auto);
+    }
+    match s.parse::<f64>() {
+        Ok(secs) if secs >= 0.0 && secs.is_finite() => Ok(EcmSecs::Fixed(secs)),
+        _ => Err(format!("{s:?} is neither `auto` nor a number of seconds")),
+    }
+}
+
+/// One line per engine and number size: the share of numbers whose hardest
+/// factor fell in each size band, and the ECM target that would have been fastest.
+fn stats_report(rows: &[db::StatRow]) -> String {
+    use std::collections::BTreeMap;
+    if rows.is_empty() {
+        return "no results recorded yet\n".to_string();
+    }
+    let mut groups: BTreeMap<(&str, u32), Vec<tuning::FactorClass>> = BTreeMap::new();
+    for row in rows {
+        groups.entry((&row.engine, row.digits)).or_default().push(tuning::FactorClass {
+            hardest_digits: row.hardest_digits,
+            count: row.count,
+            mean_secs: row.seconds / row.count.max(1) as f64,
+        });
+    }
+    let bands: [(&str, u32, u32); 6] = [
+        ("<=10", 1, 10),
+        ("11-15", 11, 15),
+        ("16-20", 16, 20),
+        ("21-25", 21, 25),
+        ("26-30", 26, 30),
+        (">30", 31, u32::MAX),
+    ];
+    let mut out = format!("{:<9} {:>6} {:>6}", "engine", "digits", "count");
+    for (name, _, _) in bands {
+        out += &format!(" {name:>6}");
+    }
+    out += &format!(" {:>6} {:>8} {:>15}\n", "none", "mean s", "best ECM target");
+    for ((engine, digits), classes) in &groups {
+        let total: u64 = classes.iter().map(|c| c.count).sum();
+        let share = |lo: u32, hi: u32| {
+            let n: u64 = classes
+                .iter()
+                .filter(|c| c.hardest_digits >= lo && c.hardest_digits <= hi)
+                .map(|c| c.count)
+                .sum();
+            format!("{:.0}%", 100.0 * n as f64 / total as f64)
+        };
+        let mean = classes.iter().map(|c| c.mean_secs * c.count as f64).sum::<f64>() / total as f64;
+        let best = match tuning::best_target(*digits, classes) {
+            Some((0, secs)) => format!("none ({secs:.1} s)"),
+            Some((target, secs)) => format!("t{target} ({secs:.1} s)"),
+            None => "-".to_string(),
+        };
+        out += &format!("{engine:<9} {digits:>6} {total:>6}");
+        for (_, lo, hi) in bands {
+            out += &format!(" {:>6}", share(lo, hi));
+        }
+        out += &format!(" {:>6} {mean:>8.2} {best:>15}\n", share(0, 0));
+    }
+    out += "(bands are the digits of each number's second-largest prime; `none` is not fully factored. \
+            The target is rough until there are hundreds of numbers per size.)\n";
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +396,16 @@ impl std::fmt::Display for DigitRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let ecm_secs = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.ecm_secs).map_err(|e| e.kind());
+        assert_eq!(ecm_secs(&["factordb", "stats"]), Ok(EcmSecs::Auto));
+        assert_eq!(ecm_secs(&["factordb", "stats", "--ecm-secs", "2.5"]), Ok(EcmSecs::Fixed(2.5)));
+        assert!(ecm_secs(&["factordb", "stats", "--ecm-secs", "-1"]).is_err());
+    }
 
     #[test]
     fn parses_digit_ranges() {
