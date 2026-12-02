@@ -2,6 +2,7 @@ mod arith;
 mod client;
 mod ecm;
 mod state;
+mod token;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -53,6 +54,11 @@ struct Cli {
     /// Run even though factordb refused a request with HTTP 429 within the last hour.
     #[arg(long, global = true)]
     force: bool,
+
+    /// Report without credit. Without this flag the run fails unless a token is found
+    /// in $FACTORDB_TOKEN or the macOS Keychain.
+    #[arg(long, global = true)]
+    anonymous: bool,
 }
 
 #[derive(Subcommand)]
@@ -99,7 +105,20 @@ fn run(cli: &Cli) -> Result<()> {
         }
     }
 
-    let token = std::env::var("FACTORDB_TOKEN").ok().filter(|t| !t.is_empty());
+    let token = if cli.anonymous {
+        eprintln!("reporting anonymously (--anonymous)");
+        None
+    } else {
+        match token::find()? {
+            Some((token, source)) => {
+                eprintln!("reporting with credit, using the token from {source}");
+                Some(token)
+            }
+            // A dry run reports nothing, so there is no credit to lose.
+            None if cli.dry_run => None,
+            None => bail!(token::missing_message()),
+        }
+    };
     let mut worker = Worker {
         client: Client::new(state.clone(), token)?,
         exhausted: state.exhausted(cli.timeout)?,
@@ -204,17 +223,22 @@ impl Worker<'_> {
         };
 
         let reported = !factors.is_empty() && !self.cli.dry_run;
+        let mut uncredited = None;
         if reported {
-            self.client.report(id, &factors)?;
+            let response = self.client.report(id, &factors)?;
+            if self.client.has_token() && response.get("credited").and_then(|c| c.as_bool()) != Some(true) {
+                uncredited = Some(response);
+            }
         }
         if outcome == Outcome::NoFactor {
             self.exhausted.insert(id);
         }
 
+        let millis = (seconds * 1000.0).round() as u64;
         let summary = match outcome {
-            Outcome::NoFactor => format!("no factor in {seconds:.1} s"),
+            Outcome::NoFactor => format!("no factor in {millis} ms"),
             _ => format!(
-                "{} in {seconds:.1} s: {}{}",
+                "{} in {millis} ms: {}{}",
                 if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
                 factors.join(" "),
                 if reported { " (reported)" } else { " (not reported: --dry-run)" }
@@ -233,6 +257,12 @@ impl Worker<'_> {
             timeout_secs: self.cli.timeout,
             reported,
         })?;
+        if let Some(response) = uncredited {
+            bail!(
+                "factordb accepted the factors of id {id} but did not credit them \
+                 (response: {response}); check the token, or pass --anonymous"
+            );
+        }
         Ok(true)
     }
 }

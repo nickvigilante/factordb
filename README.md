@@ -12,7 +12,7 @@ A small worker that takes composite numbers from [factordb.com](https://factordb
 ```bash
 cargo build --release
 
-# Try it without reporting anything.
+# Try it without reporting anything (no token needed).
 ./target/release/factordb count 5 --dry-run
 
 # One specific number, as decimal or as an expression factordb understands.
@@ -32,6 +32,7 @@ cargo build --release
 | `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results log live (`$XDG_STATE_HOME/factordb` if set). |
 | `--dry-run` | off | Factor, but report nothing. |
 | `--force` | off | Run despite a recent HTTP 429. |
+| `--anonymous` | off | Report without credit instead of requiring a token (see [Credit](#credit)). |
 
 Each number gets one line of output, `found`, `none` or `skip`, and one JSON line in `results.jsonl` in the state directory.
 
@@ -53,8 +54,18 @@ factordb is a free service, and its [limits page](https://factordb.com/limits.ph
 
 ## Credit
 
-Reports are anonymous by default.
-If factordb issues you a user token (see its limits page), set `FACTORDB_TOKEN` and the worker sends it as `X-Fdb-User-Token` and asks for credit.
+Every report asks for credit, so a run fails at startup unless it finds a factordb user token or is given `--anonymous`.
+The worker sends the token as `X-Fdb-User-Token` and stops if factordb accepts a report without crediting it, so a bad token cannot go unnoticed.
+A `--dry-run` reports nothing and needs no token.
+
+The worker looks for the token in two places, in this order:
+
+1. The `FACTORDB_TOKEN` environment variable, which suits servers: inject it from a Kubernetes secret or a systemd `EnvironmentFile`.
+1. On macOS, the login Keychain item with service `factordb`. Store it once with the command below, which prompts for the token so it never lands in your shell history:
+
+   ```bash
+   security add-generic-password -U -s factordb -a "$USER" -w
+   ```
 
 ## License
 
