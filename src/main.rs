@@ -234,10 +234,11 @@ impl Worker<'_> {
             self.exhausted.insert(id);
         }
 
+        let millis = (seconds * 1000.0).round() as u64;
         let summary = match outcome {
-            Outcome::NoFactor => format!("no factor in {seconds:.1} s"),
+            Outcome::NoFactor => format!("no factor in {millis} ms"),
             _ => format!(
-                "{} in {seconds:.1} s: {}{}",
+                "{} in {millis} ms: {}{}",
                 if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
                 factors.join(" "),
                 if reported { " (reported)" } else { " (not reported: --dry-run)" }
