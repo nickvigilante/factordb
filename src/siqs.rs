@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use num_bigint::BigUint;
+pub use rusqsieve::EcmBudget;
 use rusqsieve::{factor_with_progress, FactorConfig, Natural, Parallelism, ProgressAction};
 
 use crate::ecm::Factorization;
@@ -16,21 +17,29 @@ use crate::ecm::Factorization;
 /// are small enough for its trial division, Pollard rho or ECM.
 type Wide = Natural<8>;
 
+/// How much of rusqsieve's own elliptic curve method runs before its sieve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Curves {
+    /// None: right after a GMP-ECM pass, more curves are wasted.
+    Off,
+    /// A caller-chosen bound and curve count.
+    Budget(EcmBudget),
+}
+
 /// Factors `n` completely, or returns it unfactored if the deadline passes,
 /// the number is out of range, or rusqsieve fails.
-///
-/// `ecm` turns on rusqsieve's own short ECM pass before the sieve. It is
-/// pointless right after a GMP-ECM pass, but makes the cross-check a complete
-/// method on its own.
-pub fn factor(n: &BigUint, deadline: Instant, ecm: bool) -> Factorization {
+pub fn factor(n: &BigUint, deadline: Instant, curves: Curves) -> Factorization {
     let unfactored = || Factorization { primes: vec![], composites: vec![n.clone()] };
     let Ok(input) = Wide::from_decimal(&n.to_string()) else {
         return unfactored();
     };
     let config = FactorConfig::default()
         // The pipeline already runs one number per thread.
-        .with_parallelism(Parallelism::threads(1).expect("one thread is a valid count"))
-        .with_ecm(ecm);
+        .with_parallelism(Parallelism::threads(1).expect("one thread is a valid count"));
+    let config = match curves {
+        Curves::Off => config.with_ecm(false),
+        Curves::Budget(budget) => config.with_ecm_budget(budget),
+    };
     let cancel_after_deadline = |_: &rusqsieve::ProgressSnapshot| {
         if Instant::now() >= deadline {
             ProgressAction::Cancel
@@ -66,21 +75,21 @@ mod tests {
         let p = big("100000000000031");
         let q = big("100000000000067");
         let n = &p * &q;
-        let result = factor(&n, Instant::now() + Duration::from_secs(30), false);
+        let result = factor(&n, Instant::now() + Duration::from_secs(30), Curves::Off);
         assert_eq!(result, Factorization { primes: vec![p, q], composites: vec![] });
     }
 
     #[test]
     fn past_deadline_leaves_the_number() {
         let n = big("618970019642690137449562111") * big("162259276829213363391578010288127");
-        let result = factor(&n, Instant::now(), false);
+        let result = factor(&n, Instant::now(), Curves::Off);
         assert_eq!(result.composites, vec![n]);
     }
 
     #[test]
     fn too_wide_input_is_left_alone() {
         let n = BigUint::from(3u32).pow(400) * BigUint::from(5u32);
-        let result = factor(&n, Instant::now() + Duration::from_secs(5), false);
+        let result = factor(&n, Instant::now() + Duration::from_secs(5), Curves::Off);
         assert!(result.primes.is_empty() || result.primes.iter().product::<BigUint>() == n);
     }
 }

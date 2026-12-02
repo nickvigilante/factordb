@@ -53,7 +53,7 @@ pub fn measure_slowdown() -> Option<f64> {
     let mut secs = Vec::with_capacity(CALIBRATION_RUNS);
     for _ in 0..CALIBRATION_RUNS {
         let start = Instant::now();
-        let result = siqs::factor(&n, start + Duration::from_secs(60), false);
+        let result = siqs::factor(&n, start + Duration::from_secs(60), siqs::Curves::Off);
         if result.primes != expected {
             return None;
         }
@@ -81,6 +81,43 @@ pub fn ecm_time(digits: u32, fraction: f64, slowdown: f64) -> Duration {
     let secs = sieve_secs(digits) * fraction * slowdown;
     // NaN fails both comparisons in `clamp`'s ordering, so it is handled first.
     Duration::from_secs_f64(if secs.is_nan() { 0.0 } else { secs.clamp(0.0, MAX_ECM_SECS) })
+}
+
+/// For the rusqsieve engine, the factor size in digits that its own ECM should
+/// search to: `ratio` times the number's digits. The usual rule is about 0.3;
+/// rusqsieve's curves are slower than GMP-ECM's, and a sweep at 60, 70 and 80
+/// digits found 0.27 best.
+pub fn target_factor_digits(digits: u32, ratio: f64) -> f64 {
+    f64::from(digits) * ratio
+}
+
+/// The standard ECM levels from the GMP-ECM documentation: factor digits, B1,
+/// and the curves that give a good chance of finding a factor that size.
+const LEVELS: [(f64, f64, f64); 6] = [
+    (15.0, 2_000.0, 25.0),
+    (20.0, 11_000.0, 90.0),
+    (25.0, 50_000.0, 300.0),
+    (30.0, 250_000.0, 700.0),
+    (35.0, 1_000_000.0, 1_800.0),
+    (40.0, 3_000_000.0, 5_100.0),
+];
+
+/// B1 and curve count for searching to `factor_digits`, interpolated
+/// geometrically between the standard levels and clamped to the table's ends.
+pub fn budget_for(factor_digits: f64) -> (u64, u32) {
+    let (first, last) = (LEVELS[0], LEVELS[LEVELS.len() - 1]);
+    let (b1, curves) = if factor_digits.is_nan() || factor_digits <= first.0 {
+        (first.1, first.2)
+    } else if factor_digits >= last.0 {
+        (last.1, last.2)
+    } else {
+        let i = LEVELS.iter().rposition(|level| level.0 <= factor_digits).expect("inside the table");
+        let (lo, hi) = (LEVELS[i], LEVELS[i + 1]);
+        let t = (factor_digits - lo.0) / (hi.0 - lo.0);
+        let between = |a: f64, b: f64| (a.ln() + t * (b.ln() - a.ln())).exp();
+        (between(lo.1, hi.1), between(lo.2, hi.2))
+    };
+    (b1.round() as u64, curves.round() as u32)
 }
 
 /// Numbers of one size whose hardest factor had one size, and their mean time.
@@ -187,6 +224,27 @@ mod tests {
         let (target, secs) = best_target(70, &classes, 1.0).unwrap();
         assert_eq!(target, 23);
         assert!(secs < sieve_secs(70) / 2.0, "{secs}");
+    }
+
+    #[test]
+    fn budgets_follow_the_standard_levels() {
+        assert_eq!(budget_for(20.0), (11_000, 90));
+        assert_eq!(budget_for(10.0), (2_000, 25));
+        assert_eq!(budget_for(f64::NAN), (2_000, 25));
+        assert_eq!(budget_for(99.0), (3_000_000, 5_100));
+        let (b1, curves) = budget_for(22.5);
+        assert!((11_000..50_000).contains(&b1) && (90..300).contains(&curves), "{b1} {curves}");
+    }
+
+    #[test]
+    fn rusqsieve_budgets_land_near_the_sweep_winners() {
+        // Best in the sweep: 2,000 x 50 at 60 digits, 11,000 x 90 at 70 and
+        // 25,000 x 150 at 80. Each should be within a factor of 2 in B1.
+        for (digits, best_b1) in [(60, 2_000.0), (70, 11_000.0), (80, 25_000.0)] {
+            let (b1, _) = budget_for(target_factor_digits(digits, 0.27));
+            let ratio = b1 as f64 / best_b1;
+            assert!((0.5..=2.0).contains(&ratio), "{digits} digits: B1 {b1}");
+        }
     }
 
     #[test]

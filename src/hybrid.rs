@@ -21,7 +21,7 @@ use num_bigint::BigUint;
 
 use crate::ecm::{self, Factorization};
 use crate::pipeline::Found;
-use crate::siqs;
+use crate::siqs::{self, Curves, EcmBudget};
 use crate::state::{CrossCheck, Verdict};
 use crate::tuning;
 
@@ -73,6 +73,30 @@ impl EcmTime {
     }
 }
 
+/// How much of rusqsieve's own ECM the rusqsieve method runs before its sieve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RsqBudget {
+    Fixed(EcmBudget),
+    /// Search to this ratio of the number's digits, with the standard B1 and
+    /// curve count for that factor size.
+    Auto { ratio: f64 },
+}
+
+/// The ratio a sweep at 60, 70 and 80 digits found fastest.
+pub const DEFAULT_RSQ_RATIO: f64 = 0.27;
+
+impl RsqBudget {
+    pub fn for_number(self, n: &BigUint) -> EcmBudget {
+        match self {
+            RsqBudget::Fixed(budget) => budget,
+            RsqBudget::Auto { ratio } => {
+                let (b1, curves) = tuning::budget_for(tuning::target_factor_digits(n.to_string().len() as u32, ratio));
+                EcmBudget::new(b1, curves).expect("the standard levels are all above zero")
+            }
+        }
+    }
+}
+
 pub struct Hybrid {
     pub method: Method,
     pub ecm: PathBuf,
@@ -81,12 +105,26 @@ pub struct Hybrid {
     pub check_every: u64,
     /// The cross-check's own time limit, separate from the number's.
     pub check_timeout: Duration,
+    pub rsq_budget: RsqBudget,
     jobs: AtomicU64,
 }
 
 impl Hybrid {
     pub fn new(method: Method, ecm: PathBuf, ecm_budget: EcmTime, check_every: u64, check_timeout: Duration) -> Self {
-        Self { method, ecm, ecm_budget, check_every, check_timeout, jobs: AtomicU64::new(0) }
+        Self {
+            method,
+            ecm,
+            ecm_budget,
+            check_every,
+            check_timeout,
+            rsq_budget: RsqBudget::Auto { ratio: DEFAULT_RSQ_RATIO },
+            jobs: AtomicU64::new(0),
+        }
+    }
+
+    pub fn with_rsq_budget(mut self, budget: RsqBudget) -> Self {
+        self.rsq_budget = budget;
+        self
     }
 
     pub fn factor(&self, n: &BigUint, deadline: Instant) -> Result<Found> {
@@ -103,14 +141,14 @@ impl Hybrid {
 
     pub fn factor_with(&self, method: Method, n: &BigUint, deadline: Instant) -> Result<Factorization> {
         if method == Method::Rusqsieve {
-            return Ok(siqs::factor(n, deadline, true));
+            return Ok(siqs::factor(n, deadline, Curves::Budget(self.rsq_budget.for_number(n))));
         }
         let ecm_deadline = Instant::now().checked_add(self.ecm_budget.for_number(n)).map_or(deadline, |t| t.min(deadline));
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;
         let mut factorization = Factorization { primes: after_ecm.primes, composites: vec![] };
         for composite in after_ecm.composites {
             // GMP-ECM already looked for small factors, so rusqsieve's own ECM is skipped.
-            let part = siqs::factor(&composite, deadline, false);
+            let part = siqs::factor(&composite, deadline, Curves::Off);
             factorization.primes.extend(part.primes);
             factorization.composites.extend(part.composites);
         }
