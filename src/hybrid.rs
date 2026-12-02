@@ -57,15 +57,18 @@ impl Method {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EcmTime {
     Fixed(Duration),
-    /// This share of the sieve's predicted time for a number of that size.
-    Auto { fraction: f64 },
+    /// This share of the sieve's predicted time for a number of that size, on
+    /// a machine `slowdown` times slower than the one the model was fitted on.
+    Auto { fraction: f64, slowdown: f64 },
 }
 
 impl EcmTime {
     pub fn for_number(self, n: &BigUint) -> Duration {
         match self {
             EcmTime::Fixed(time) => time,
-            EcmTime::Auto { fraction } => tuning::ecm_time(n.to_string().len() as u32, fraction),
+            EcmTime::Auto { fraction, slowdown } => {
+                tuning::ecm_time(n.to_string().len() as u32, fraction, slowdown)
+            }
         }
     }
 }
