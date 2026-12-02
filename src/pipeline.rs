@@ -16,8 +16,15 @@ use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, 
 use num_bigint::BigUint;
 
 use crate::client::Client;
+use crate::db::{Claim, Db, Factor, Finished, NewNumber, Status};
 use crate::ecm::Factorization;
-use crate::state::{now, CrossCheck, Outcome, Record, State, Verdict};
+use crate::state::{CrossCheck, Verdict};
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// Factors a number as far as it can before the deadline.
 pub type Engine = Arc<dyn Fn(&BigUint, Instant) -> Result<Found> + Send + Sync>;
@@ -32,6 +39,9 @@ pub struct Found {
 /// checking again whether there is room.
 const FULL_QUEUE_WAIT: Duration = Duration::from_millis(500);
 
+/// How often a long run deletes old rows and checks the database size.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
 pub struct Settings {
     pub threads: usize,
     pub timeout_secs: u64,
@@ -43,6 +53,17 @@ pub struct Settings {
     /// Recorded with each result, so a number one engine gave up on is still
     /// tried by another.
     pub engine_name: &'static str,
+    /// How long submitted and cancelled numbers stay in the database.
+    pub retain: Duration,
+}
+
+impl Settings {
+    /// Age after which a queued claim must belong to a worker that died: a
+    /// number waits at most one turn in the queue, then runs for at most its
+    /// timeout plus a cross-check of the same length.
+    fn stale_after(&self) -> Duration {
+        Duration::from_secs(4 * self.timeout_secs + 60)
+    }
 }
 
 pub enum Source {
@@ -55,7 +76,6 @@ struct Job {
     n: BigUint,
     term: String,
     digits: u32,
-    status: String,
 }
 
 struct Done {
@@ -66,16 +86,32 @@ struct Done {
 
 pub struct Pipeline {
     client: Client,
-    state: State,
+    db: Db,
     settings: Settings,
-    exhausted: HashSet<u64>,
     in_flight: HashSet<u64>,
+    last_cleanup: Instant,
 }
 
 impl Pipeline {
-    pub fn new(client: Client, state: State, settings: Settings) -> Result<Self> {
-        let exhausted = state.exhausted(settings.timeout_secs, settings.engine_name)?;
-        Ok(Self { client, state, settings, exhausted, in_flight: HashSet::new() })
+    pub fn new(client: Client, db: Db, settings: Settings) -> Result<Self> {
+        let mut pipeline = Self { client, db, settings, in_flight: HashSet::new(), last_cleanup: Instant::now() };
+        pipeline.cleanup()?;
+        Ok(pipeline)
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.last_cleanup = Instant::now();
+        let report = self.db.cleanup(now_ms(), self.settings.retain, self.settings.stale_after())?;
+        if report.stale + report.expired + report.trimmed > 0 {
+            eprintln!(
+                "database: removed {} old rows{}, released {} stale claims; {:.1} MB in use",
+                report.expired + report.trimmed,
+                if report.trimmed > 0 { format!(" ({} early, to stay under the size limit)", report.trimmed) } else { String::new() },
+                report.stale,
+                report.bytes as f64 / 1e6
+            );
+        }
+        Ok(())
     }
 
     pub fn run(mut self, source: Source, engine: Engine) -> Result<()> {
@@ -124,6 +160,13 @@ impl Pipeline {
         for handle in handles {
             let _ = handle.join();
         }
+        // Numbers whose results were never processed go back to the pool.
+        if !self.in_flight.is_empty() {
+            let ids: Vec<u64> = self.in_flight.drain().collect();
+            if let Err(e) = self.db.cancel(ids, now_ms()) {
+                eprintln!("warning: could not release unfinished claims: {e:#}");
+            }
+        }
         drained
     }
 
@@ -144,6 +187,9 @@ impl Pipeline {
         let mut dispatched = 0;
         loop {
             self.drain(done_rx)?;
+            if self.last_cleanup.elapsed() >= CLEANUP_INTERVAL {
+                self.cleanup()?;
+            }
             self.client.ensure_quota(self.settings.max_quota)?;
             let batch = self.client.random_composites(digits, self.settings.batch)?;
             let mut queued_any = false;
@@ -216,31 +262,26 @@ impl Pipeline {
             Some("factordb did not return its decimal expansion".to_string())
         } else if self.in_flight.contains(&id) {
             Some("already being factored".to_string())
-        } else if skip_exhausted && self.exhausted.contains(&id) {
-            Some(format!("already tried for {} s without success", self.settings.timeout_secs))
         } else {
-            None
+            let new = NewNumber {
+                id,
+                number: &info.term,
+                digits: info.digits,
+                engine: self.settings.engine_name,
+                timeout_secs: self.settings.timeout_secs,
+            };
+            match self.db.claim(&new, skip_exhausted, now_ms())? {
+                Claim::Claimed => None,
+                Claim::Running => Some("another worker is factoring it".to_string()),
+                Claim::Tried(reason) => Some(reason.to_string()),
+            }
         };
         if let Some(reason) = skip_reason {
             println!("skip  {}: {reason}", label(&info.term, info.digits, id));
-            self.state.log(&Record {
-                time: now(),
-                id: Some(id),
-                number: info.term,
-                status: info.status,
-                outcome: Outcome::Skipped,
-                factors: vec![],
-                seconds: 0.0,
-                timeout_secs: self.settings.timeout_secs,
-                reported: false,
-                credited: 0,
-                engine: Some(self.settings.engine_name.to_string()),
-                cross_check: None,
-            })?;
             return Ok(None);
         }
         let n = info.term.parse().context("factordb returned a non-decimal term")?;
-        Ok(Some(Job { id, n, term: info.term, digits: info.digits, status: info.status }))
+        Ok(Some(Job { id, n, term: info.term, digits: info.digits }))
     }
 
     /// Reports, prints and logs one factoring thread's result.
@@ -253,13 +294,7 @@ impl Pipeline {
         let seconds = seconds - check.as_ref().map_or(0.0, |c| c.seconds);
 
         let factors: Vec<String> = result.reportable(&job.n).iter().map(ToString::to_string).collect();
-        let outcome = if factors.is_empty() {
-            Outcome::NoFactor
-        } else if result.composites.is_empty() {
-            Outcome::FullyFactored
-        } else {
-            Outcome::PartlyFactored
-        };
+        let fully = result.composites.is_empty();
 
         let disagreed = check.as_ref().is_some_and(|c| c.verdict == Verdict::Disagreed);
         if let Some(check) = &check {
@@ -280,18 +315,32 @@ impl Pipeline {
             println!("{line}");
         }
 
+        // Recorded before reporting, so a failed report leaves the factors in
+        // the database as `factored` rather than losing them.
+        let status = if disagreed {
+            Status::Flagged
+        } else if factors.is_empty() {
+            Status::NoFactor
+        } else {
+            Status::Factored
+        };
+        let rows = Factor::rows(&job.n, &result);
+        let finished = Finished { status, factors: &rows, seconds, cross_check: check.as_ref() };
+        self.db.record(job.id, &finished, now_ms())?;
+
         let reported = !factors.is_empty() && !self.settings.dry_run && !disagreed;
         let credited = if reported { self.client.report(job.id, &factors)? } else { 0 };
-        if outcome == Outcome::NoFactor {
-            self.exhausted.insert(job.id);
+        if reported {
+            self.db.mark_submitted(job.id, credited, now_ms())?;
         }
 
         let millis = (seconds * 1000.0).round() as u64;
-        let summary = match outcome {
-            Outcome::NoFactor => format!("no factor in {millis} ms"),
-            _ => format!(
+        let summary = if factors.is_empty() {
+            format!("no factor in {millis} ms")
+        } else {
+            format!(
                 "{} in {millis} ms: {}{}",
-                if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
+                if fully { "fully factored" } else { "partly factored" },
                 factors.join(" "),
                 if disagreed {
                     " (not reported: flagged)".to_string()
@@ -302,28 +351,14 @@ impl Pipeline {
                 } else {
                     " (reported anonymously)".to_string()
                 }
-            ),
+            )
         };
         println!(
             "{:<5} {}: {summary}",
             if factors.is_empty() { "none" } else { "found" },
             label(&job.term, job.digits, job.id)
         );
-
-        self.state.log(&Record {
-            time: now(),
-            id: Some(job.id),
-            number: job.term,
-            status: job.status,
-            outcome,
-            factors,
-            seconds,
-            timeout_secs: self.settings.timeout_secs,
-            reported,
-            credited,
-            engine: Some(self.settings.engine_name.to_string()),
-            cross_check: check,
-        })
+        Ok(())
     }
 }
 

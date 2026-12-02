@@ -1,6 +1,5 @@
-use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +11,6 @@ use serde::{Deserialize, Serialize};
 pub const LOCKOUT_SECS: u64 = 60 * 60;
 
 const LOCKOUT_FILE: &str = "lockout.json";
-const RESULTS_FILE: &str = "results.jsonl";
 const PRIMALITY_FILE: &str = "primality.jsonl";
 
 #[derive(Clone)]
@@ -24,36 +22,6 @@ pub struct State {
 struct Lockout {
     at: u64,
     reason: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    FullyFactored,
-    PartlyFactored,
-    NoFactor,
-    Skipped,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Record {
-    pub time: u64,
-    pub id: Option<u64>,
-    pub number: String,
-    pub status: String,
-    pub outcome: Outcome,
-    pub factors: Vec<String>,
-    pub seconds: f64,
-    pub timeout_secs: u64,
-    pub reported: bool,
-    #[serde(default)]
-    pub credited: u64,
-    /// Which factoring method produced this record. Absent in records written
-    /// before the sieve was added, which came from GMP-ECM alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cross_check: Option<CrossCheck>,
 }
 
 /// A second, independent factorization of a sampled number.
@@ -121,46 +89,13 @@ impl State {
         Ok(())
     }
 
-    pub fn log(&self, record: &Record) -> Result<()> {
-        self.append(RESULTS_FILE, &serde_json::to_string(record)?)
-    }
-
     pub fn log_event(&self, event: &serde_json::Value) -> Result<()> {
-        self.append(PRIMALITY_FILE, &event.to_string())
-    }
-
-    fn append(&self, file_name: &str, line: &str) -> Result<()> {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join(file_name))?;
-        writeln!(file, "{line}")?;
+            .open(self.dir.join(PRIMALITY_FILE))?;
+        writeln!(file, "{event}")?;
         Ok(())
-    }
-
-    /// Ids of numbers on which ECM already ran at least `timeout_secs` and
-    /// found nothing: rerunning the same effort is unlikely to do better.
-    /// Numbers `engine` already gave up on with at least this timeout. Another
-    /// engine's failures do not count: the sieve can finish what ECM could not.
-    pub fn exhausted(&self, timeout_secs: u64, engine: &str) -> Result<HashSet<u64>> {
-        let file = match fs::File::open(self.dir.join(RESULTS_FILE)) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut ids = HashSet::new();
-        for line in BufReader::new(file).lines() {
-            let Ok(record) = serde_json::from_str::<Record>(&line?) else {
-                continue;
-            };
-            if record.outcome == Outcome::NoFactor
-                && record.timeout_secs >= timeout_secs
-                && record.engine.as_deref() == Some(engine)
-            {
-                ids.extend(record.id);
-            }
-        }
-        Ok(ids)
     }
 }
 
@@ -168,15 +103,11 @@ impl State {
 mod tests {
     use super::*;
 
-    fn temp_state(name: &str) -> State {
-        let dir = std::env::temp_dir().join(format!("factordb-test-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        State::open(dir).unwrap()
-    }
-
     #[test]
     fn lockout_lasts_an_hour() {
-        let state = temp_state("lockout");
+        let dir = std::env::temp_dir().join(format!("factordb-test-lockout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = State::open(dir).unwrap();
         assert!(state.lockout_remaining(1_000).unwrap().is_none());
         state.record_lockout(1_000, "HTTP 429").unwrap();
         assert_eq!(
@@ -184,34 +115,5 @@ mod tests {
             Some((LOCKOUT_SECS - 60, "HTTP 429".to_string()))
         );
         assert!(state.lockout_remaining(1_000 + LOCKOUT_SECS).unwrap().is_none());
-    }
-
-    fn record(id: u64, outcome: Outcome, timeout_secs: u64) -> Record {
-        Record {
-            time: 0,
-            id: Some(id),
-            number: String::new(),
-            status: "C".into(),
-            outcome,
-            factors: vec![],
-            seconds: 0.0,
-            timeout_secs,
-            reported: false,
-            credited: 0,
-            engine: Some("hybrid".into()),
-            cross_check: None,
-        }
-    }
-
-    #[test]
-    fn exhausted_respects_timeout() {
-        let state = temp_state("exhausted");
-        state.log(&record(1, Outcome::NoFactor, 60)).unwrap();
-        state.log(&record(2, Outcome::FullyFactored, 60)).unwrap();
-        state.log(&record(3, Outcome::NoFactor, 10)).unwrap();
-        state.log(&Record { engine: None, ..record(4, Outcome::NoFactor, 60) }).unwrap();
-        assert_eq!(state.exhausted(60, "hybrid").unwrap(), HashSet::from([1]));
-        assert_eq!(state.exhausted(10, "hybrid").unwrap(), HashSet::from([1, 3]));
-        assert!(state.exhausted(10, "other").unwrap().is_empty());
     }
 }

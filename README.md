@@ -36,12 +36,38 @@ cargo build --release
 | `--batch` | `20` | Composites downloaded per request. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
 | `--ecm` | `ecm` | Path to the GMP-ECM binary. |
-| `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results log live (`$XDG_STATE_HOME/factordb` if set). |
+| `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results database live (`$XDG_STATE_HOME/factordb` if set). |
+| `--max-db-mb` | `256` | Size limit for the results database (see [Results database](#results-database)). |
+| `--retain-hours` | `24` | How long submitted and cancelled numbers stay in the database. |
 | `--dry-run` | off | Factor, but report nothing. |
 | `--force` | off | Run despite a recent HTTP 429. |
 | `--anonymous` | off | Report without credit instead of requiring a token (see [Credit](#credit)). |
 
-Each number gets one line of output, `found`, `none` or `skip`, and one JSON line in `results.jsonl` in the state directory.
+Each number gets one line of output, `found`, `none` or `skip`, and a row in the results database.
+
+## Results database
+
+Every number the worker claims is kept in `factordb.sqlite` in the state directory, with its factors in a second table indexed by value: one row per distinct factor, marked prime or composite, with an exponent for how many times it divides the number.
+SQLite runs in write-ahead-log mode with serializable transactions, so several worker processes can share one database on a local disk (not a network drive): claiming a number is a single write transaction, and two workers never factor the same one.
+
+| Status | Meaning |
+| --- | --- |
+| `queued` | Claimed, waiting for or being factored. |
+| `factored` | Factored but not reported: a dry run, or the report failed, so the factors are not lost. |
+| `submitted` | Reported to factordb. |
+| `no_factor` | Ran for the whole timeout without a factor; skipped later unless the timeout is raised. |
+| `flagged` | The cross-check disagreed and nothing was reported. Kept for review. |
+| `cancelled` | The run stopped first, or the claim was abandoned by a worker that crashed. |
+
+At startup and every 10 minutes the worker deletes `submitted` and `cancelled` rows older than `--retain-hours`, and cancels `queued` claims older than any number could take to finish.
+If the database is still over `--max-db-mb`, it deletes every `submitted` and `cancelled` row, then the oldest `no_factor` rows, until it is back under 90% of the limit; forgetting a `no_factor` result only means the number may be tried again.
+If that is not enough the run stops with an error, and SQLite itself refuses to grow the file past 125% of the limit in case trimming ever falls behind.
+
+```bash
+sqlite3 ~/.local/state/factordb/factordb.sqlite \
+  "SELECT status, count(*) FROM numbers GROUP BY status" \
+  "SELECT n.id, n.number FROM numbers n JOIN factors f ON f.number_id = n.id WHERE f.factor = '1000003'"
+```
 
 ## Probable primes and untested numbers
 
@@ -68,13 +94,13 @@ factordb limits requests per address, so only the API thread holds the connectio
 The factoring threads wait on a small queue, holding at most one waiting number per thread, and hand their results back to the API thread, which reports them between its other requests.
 
 1. The API thread downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
-2. Before queueing a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, is already being factored, or on which ECM already ran at least as long without success.
+2. Before queueing a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, is already being factored by any worker sharing the database, or on which the same engine already ran at least as long without success.
 3. A factoring thread removes primes below 10,000 by trial division, then runs GMP-ECM with rising bounds (B1 from 2,000 upward, following the GMP-ECM README) for up to `--ecm-secs`, repeating on each factor that is not a probable prime.
    Most composites have a factor small enough for ECM to find in well under a second.
 4. Whatever is still composite goes to rusqsieve's quadratic sieve, whose time depends on the size of the number rather than of its factors, so it finishes the balanced numbers ECM would spend minutes on: a 70-digit product of two 35-digit primes takes about 15 seconds.
    The sieve accepts up to 400 bits, about 120 digits.
 5. Every `--cross-check`-th number is factored again by rusqsieve alone, with its own ECM, independent of GMP-ECM.
-   Both results are checked to multiply back to the number, and prime factorizations are unique, so two complete results can only differ if one method has a bug: such a number is printed as `FLAG`, logged, and not reported.
+   Both results are checked to multiply back to the number, and prime factorizations are unique, so two complete results can only differ if one method has a bug: such a number is printed as `FLAG`, kept as `flagged`, and not reported.
    If the main result stopped short and the check finished, the check's result is used.
 6. Every factor is checked to divide the number before the API thread sends them all with `report_factors`; factordb verifies them again.
 
@@ -94,7 +120,7 @@ The worker sends the token as `X-Fdb-User-Token` and checks it with factordb's `
 A `--dry-run` reports nothing and needs no token.
 
 factordb only credits a factor when both it and the cofactor it leaves are new to the database and have at least 30 digits.
-Most quick ECM finds are smaller than that, so `(reported, 0 credited)` is the usual result and not an error; the count is also kept as `credited` in `results.jsonl`.
+Most quick ECM finds are smaller than that, so `(reported, 0 credited)` is the usual result and not an error; the count is also kept in the `credited` column of the results database.
 
 The worker looks for the token in two places, in this order:
 
