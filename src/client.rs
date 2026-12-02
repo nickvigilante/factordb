@@ -88,6 +88,45 @@ pub struct Account {
     pub login: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Rows<T> {
+    rows: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrpCandidate {
+    pub fid: u64,
+    pub digits: u64,
+    /// Bits for the proofs factordb can already run: 1 N-1, 2 N+1, 4 combined.
+    pub ready: u32,
+    #[serde(default)]
+    pub term: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProofProgress {
+    pub est_ms: u64,
+    pub check_remaining_ms: u64,
+    pub queued: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Listed {
+    pub fid: u64,
+    pub digits: u64,
+    #[serde(default)]
+    pub term: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrpTestInfo {
+    pub status: String,
+    pub testable: bool,
+    pub est_ms: u64,
+    pub check_remaining_ms: u64,
+    pub queued: bool,
+}
+
 /// factordb documents `credited` only as optional; it has been seen as an
 /// integer count, so accept a count, a boolean, or nothing.
 fn credited_count(response: &Value) -> u64 {
@@ -158,6 +197,64 @@ impl Client {
 
     pub fn quota(&mut self) -> Result<Quota> {
         Ok(serde_json::from_value(self.call("quota_status", json!({}))?)?)
+    }
+
+    /// Fails once any budget is at least `max_fraction` used.
+    pub fn ensure_quota(&mut self, max_fraction: f64) -> Result<()> {
+        let quota = self.quota()?;
+        let (name, fraction) = quota.tightest();
+        if fraction >= max_fraction {
+            bail!(
+                "factordb {name} budget is {:.0}% used; stopping until it resets in {} min",
+                fraction * 100.0,
+                quota.reset_secs.div_ceil(60)
+            );
+        }
+        Ok(())
+    }
+
+    /// PRPs that factordb's own N-1, N+1 or combined test may be able to prove.
+    pub fn prp_candidates(&mut self, max_digits: u64, limit: u32) -> Result<Vec<PrpCandidate>> {
+        let result = self.call(
+            "prp_candidates",
+            json!({"sort": "best", "open": false, "max_digits": max_digits, "limit": limit}),
+        )?;
+        Ok(serde_json::from_value::<Rows<PrpCandidate>>(result)?.rows)
+    }
+
+    pub fn proof_progress(&mut self, id: u64) -> Result<ProofProgress> {
+        let result = self.call("proof_progress", json!({"target": {"id": id}}))?;
+        serde_json::from_value(result).context("unexpected proof_progress response")
+    }
+
+    pub fn prove(&mut self, id: u64) -> Result<Value> {
+        self.call("prove", json!({"target": {"id": id}}))
+    }
+
+    pub fn unknowns(&mut self, max_digits: u64, limit: u32) -> Result<Vec<Listed>> {
+        let result = self.call(
+            "list_by_type",
+            json!({"table": "U", "max_digits": max_digits, "offset": 0, "limit": limit}),
+        )?;
+        Ok(serde_json::from_value::<Rows<Listed>>(result)?.rows)
+    }
+
+    pub fn prp_test_info(&mut self, id: u64) -> Result<PrpTestInfo> {
+        let result = self.call("prp_test_info", json!({"target": {"id": id}}))?;
+        serde_json::from_value(result).context("unexpected prp_test_info response")
+    }
+
+    pub fn prp_test(&mut self, id: u64) -> Result<Value> {
+        self.call("prp_test", json!({"target": {"id": id}}))
+    }
+
+    pub fn status(&mut self, id: u64) -> Result<String> {
+        let result = self.call("get_number", json!({"target": {"id": id}, "detail": 0}))?;
+        result
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .context("get_number response has no status")
     }
 
     pub fn random_composites(&mut self, digits: u32, count: u32) -> Result<Vec<String>> {
@@ -242,6 +339,39 @@ mod tests {
         assert_eq!(account.login.as_deref(), Some("nick"));
         let missing: Account = serde_json::from_str(r#"{"found":false}"#).unwrap();
         assert!(!missing.found);
+    }
+
+    #[test]
+    fn parses_primality_responses() {
+        let rows: Rows<PrpCandidate> = serde_json::from_str(
+            r#"{"has_more":true,"rows":[{"comb":10000,"digits":100364,"fid":1100000015257135673,
+                "nm1":10000,"np1":4,"preview":"163","ready":5,"tail":"249","term":"2^333355*3^28+1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(rows.rows[0].fid, 1_100_000_015_257_135_673);
+        assert_eq!(rows.rows[0].ready, 5);
+
+        let progress: ProofProgress = serde_json::from_str(
+            r#"{"check_enabled":true,"check_remaining_ms":600000,"combined":{"completeness":1.0,"provable":true},
+                "digits":100364,"est_ms":4035033,"fid":"1100000015257135673","queued":false,"will_queue":true}"#,
+        )
+        .unwrap();
+        assert_eq!(progress.est_ms, 4_035_033);
+        assert_eq!(progress.check_remaining_ms, 600_000);
+
+        let listed: Rows<Listed> = serde_json::from_str(
+            r#"{"has_more":true,"rows":[{"digits":2075,"fid":1100000015269962246,"preview":"38","tail":"33","term":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(listed.rows[0].digits, 2075);
+
+        let info: PrpTestInfo = serde_json::from_str(
+            r#"{"check_enabled":true,"check_remaining_ms":600000,"digits":2075,"est_ms":301,
+                "fid":"1100000015269962246","queued":false,"status":"CF","testable":false,"will_queue":false}"#,
+        )
+        .unwrap();
+        assert!(!info.testable);
+        assert_eq!(info.status, "CF");
     }
 
     #[test]

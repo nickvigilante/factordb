@@ -13,6 +13,7 @@ pub const LOCKOUT_SECS: u64 = 60 * 60;
 
 const LOCKOUT_FILE: &str = "lockout.json";
 const RESULTS_FILE: &str = "results.jsonl";
+const PRIMALITY_FILE: &str = "primality.jsonl";
 
 #[derive(Clone)]
 pub struct State {
@@ -95,11 +96,19 @@ impl State {
     }
 
     pub fn log(&self, record: &Record) -> Result<()> {
+        self.append(RESULTS_FILE, &serde_json::to_string(record)?)
+    }
+
+    pub fn log_event(&self, event: &serde_json::Value) -> Result<()> {
+        self.append(PRIMALITY_FILE, &event.to_string())
+    }
+
+    fn append(&self, file_name: &str, line: &str) -> Result<()> {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join(RESULTS_FILE))?;
-        writeln!(file, "{}", serde_json::to_string(record)?)?;
+            .open(self.dir.join(file_name))?;
+        writeln!(file, "{line}")?;
         Ok(())
     }
 

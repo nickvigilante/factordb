@@ -1,6 +1,7 @@
 mod arith;
 mod client;
 mod ecm;
+mod primality;
 mod state;
 mod token;
 
@@ -69,6 +70,19 @@ enum Mode {
     Count { count: u64 },
     /// Work on random composites until stopped.
     Forever,
+    /// Ask factordb's prover to prove this many PRPs that an N-1, N+1 or combined test can settle.
+    Prove {
+        count: u64,
+        /// Skip PRPs larger than this; big proofs exhaust the 600 s background budget.
+        #[arg(long, default_value_t = 5000)]
+        max_digits: u64,
+    },
+    /// Have factordb run its probable-prime test on this many untested (U) numbers.
+    Unknown {
+        count: u64,
+        #[arg(long, default_value_t = 20000)]
+        max_digits: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -144,6 +158,12 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Mode::Count { count } => worker.run_random(Some(*count))?,
         Mode::Forever => worker.run_random(None)?,
+        Mode::Prove { count, max_digits } => {
+            primality::prove(&mut worker.client, &worker.state, *count, *max_digits, cli.max_quota)?
+        }
+        Mode::Unknown { count, max_digits } => {
+            primality::test_unknown(&mut worker.client, &worker.state, *count, *max_digits, cli.max_quota)?
+        }
     }
     Ok(())
 }
@@ -157,16 +177,7 @@ struct Worker<'a> {
 
 impl Worker<'_> {
     fn check_quota(&mut self) -> Result<()> {
-        let quota = self.client.quota()?;
-        let (name, fraction) = quota.tightest();
-        if fraction >= self.cli.max_quota {
-            bail!(
-                "factordb {name} budget is {:.0}% used; stopping until it resets in {} min",
-                fraction * 100.0,
-                quota.reset_secs.div_ceil(60)
-            );
-        }
-        Ok(())
+        self.client.ensure_quota(self.cli.max_quota)
     }
 
     fn run_random(&mut self, limit: Option<u64>) -> Result<()> {

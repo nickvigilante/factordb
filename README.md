@@ -1,6 +1,7 @@
 # factordb
 
 A small worker that takes composite numbers from [factordb.com](https://factordb.com), factors them locally with [GMP-ECM](https://gitlab.inria.fr/zimmerma/ecm), and reports the factors it finds.
+It can also ask factordb to prove probable primes and to test untested numbers.
 
 ## Requirements
 
@@ -35,6 +36,24 @@ cargo build --release
 | `--anonymous` | off | Report without credit instead of requiring a token (see [Credit](#credit)). |
 
 Each number gets one line of output, `found`, `none` or `skip`, and one JSON line in `results.jsonl` in the state directory.
+
+## Probable primes and untested numbers
+
+Two more modes hand work to factordb's own servers instead of running it locally:
+
+```bash
+# Prove up to 20 PRPs whose N-1, N+1 or combined test factordb can already run.
+./target/release/factordb prove 20 --max-digits 5000
+
+# Have factordb run its BPSW probable-prime test on 5 untested (U) numbers.
+./target/release/factordb unknown 5
+```
+
+Both draw on factordb's background budget of 600 s per 30 minutes, so each checks factordb's time estimate first and skips any job that would use more than half of what is left in the window.
+Proofs of large PRPs can take over an hour of server time, which is why `prove` caps the size with `--max-digits`.
+Their results go to `primality.jsonl` in the state directory.
+
+PRPs that none of those tests can settle need an external primality certificate, such as one from Primo, uploaded to factordb; the worker does not generate certificates.
 
 ## How it works
 
