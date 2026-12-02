@@ -1,0 +1,70 @@
+# factordb
+
+A small worker that takes composite numbers from [factordb.com](https://factordb.com), factors them locally with [GMP-ECM](https://gitlab.inria.fr/zimmerma/ecm), and reports the factors it finds.
+
+## Requirements
+
+- Rust (stable) to build.
+- GMP-ECM on `PATH`, or passed with `--ecm`. On macOS: `brew install gmp-ecm`; on Debian or Ubuntu: `apt install gmp-ecm`.
+
+## Usage
+
+```bash
+cargo build --release
+
+# Try it without reporting anything.
+./target/release/factordb count 5 --dry-run
+
+# One specific number, as decimal or as an expression factordb understands.
+./target/release/factordb once 1685893296508404504278958026900035216204249557900904371785789603253067
+
+# Random 70-digit composites, 60 seconds of ECM each, until stopped.
+./target/release/factordb forever
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--timeout` | `60` | Seconds of ECM per number before moving on. |
+| `--digits` | `70` | Digit count of the composites requested from factordb. |
+| `--batch` | `20` | Composites downloaded per request. |
+| `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
+| `--ecm` | `ecm` | Path to the GMP-ECM binary. |
+| `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results log live (`$XDG_STATE_HOME/factordb` if set). |
+| `--dry-run` | off | Factor, but report nothing. |
+| `--force` | off | Run despite a recent HTTP 429. |
+
+Each number gets one line of output, `found`, `none` or `skip`, and one JSON line in `results.jsonl` in the state directory.
+
+## How it works
+
+1. It downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
+2. Before working on a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, or on which ECM already ran at least as long without success.
+3. It runs ECM with rising bounds (B1 from 2,000 up to 43,000,000, following the GMP-ECM README) until it finds a factor or the timeout runs out, then repeats on each factor that is not a probable prime.
+4. It checks that every factor divides the number before sending them all with `report_factors`; factordb verifies them again.
+
+## Being polite to factordb
+
+factordb is a free service, and its [limits page](https://factordb.com/limits.php) asks scripts to stay at a few requests per second, at most three at once, and to back off on HTTP 429.
+
+- Requests are sequential and at least 0.5 s apart; in practice ECM time spaces them far more widely.
+- Every run calls `quota_status` first and before each batch, and stops once any 30-minute budget reaches `--max-quota`.
+- An HTTP 429 writes `lockout.json` to the state directory and exits with status 2. Later runs refuse to start for an hour, the length of factordb's own block, unless given `--force`.
+- Requests carry the user agent `factordb-worker/<version> (+https://github.com/nickvigilante/factordb)`.
+
+## Credit
+
+Reports are anonymous by default.
+If factordb issues you a user token (see its limits page), set `FACTORDB_TOKEN` and the worker sends it as `X-Fdb-User-Token` and asks for credit.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

@@ -1,0 +1,246 @@
+mod arith;
+mod client;
+mod ecm;
+mod state;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use num_bigint::BigUint;
+
+use client::{Client, RateLimited};
+use state::{now, Outcome, Record, State};
+
+#[derive(Parser)]
+#[command(version, about = "Factor composites from factordb.com with GMP-ECM and report the factors found")]
+struct Cli {
+    #[command(subcommand)]
+    mode: Mode,
+
+    /// Seconds of ECM per number before moving on.
+    #[arg(long, default_value_t = 60, global = true)]
+    timeout: u64,
+
+    /// Digit count of the composites to request from factordb.
+    #[arg(long, default_value_t = 70, global = true)]
+    digits: u32,
+
+    /// Composites to download per request.
+    #[arg(long, default_value_t = 20, global = true)]
+    batch: u32,
+
+    /// Stop when any factordb budget is at least this fraction used.
+    #[arg(long, default_value_t = 0.8, global = true)]
+    max_quota: f64,
+
+    /// Path to the GMP-ECM binary.
+    #[arg(long, default_value = "ecm", global = true)]
+    ecm: PathBuf,
+
+    /// Where the lockout file and results log live.
+    /// Defaults to $XDG_STATE_HOME/factordb or ~/.local/state/factordb.
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+
+    /// Factor but do not report anything to factordb.
+    #[arg(long, global = true)]
+    dry_run: bool,
+
+    /// Run even though factordb refused a request with HTTP 429 within the last hour.
+    #[arg(long, global = true)]
+    force: bool,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Work on one number, given in decimal or as an expression factordb understands.
+    Once { number: String },
+    /// Work on this many random composites, then stop.
+    Count { count: u64 },
+    /// Work on random composites until stopped.
+    Forever,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.is::<RateLimited>() => {
+            eprintln!("error: {e}. Further runs are blocked for an hour; pass --force to override.");
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    let state = State::open(match &cli.state_dir {
+        Some(dir) => dir.clone(),
+        None => State::default_dir()?,
+    })?;
+
+    if let Some((secs, reason)) = state.lockout_remaining(now())? {
+        if cli.force {
+            eprintln!("warning: ignoring the lockout from {reason} because of --force");
+        } else {
+            bail!(
+                "factordb refused a request ({reason}); runs are blocked for another {} min. \
+                 Pass --force to override, or delete {}",
+                secs.div_ceil(60),
+                state.dir().join("lockout.json").display()
+            );
+        }
+    }
+
+    let token = std::env::var("FACTORDB_TOKEN").ok().filter(|t| !t.is_empty());
+    let mut worker = Worker {
+        client: Client::new(state.clone(), token)?,
+        exhausted: state.exhausted(cli.timeout)?,
+        state,
+        cli,
+    };
+    worker.check_quota()?;
+
+    match &cli.mode {
+        Mode::Once { number } => {
+            worker.work(number, false)?;
+        }
+        Mode::Count { count } => worker.run_random(Some(*count))?,
+        Mode::Forever => worker.run_random(None)?,
+    }
+    Ok(())
+}
+
+struct Worker<'a> {
+    client: Client,
+    state: State,
+    exhausted: HashSet<u64>,
+    cli: &'a Cli,
+}
+
+impl Worker<'_> {
+    fn check_quota(&mut self) -> Result<()> {
+        let quota = self.client.quota()?;
+        let (name, fraction) = quota.tightest();
+        if fraction >= self.cli.max_quota {
+            bail!(
+                "factordb {name} budget is {:.0}% used; stopping until it resets in {} min",
+                fraction * 100.0,
+                quota.reset_secs.div_ceil(60)
+            );
+        }
+        Ok(())
+    }
+
+    fn run_random(&mut self, limit: Option<u64>) -> Result<()> {
+        let mut done = 0;
+        loop {
+            self.check_quota()?;
+            let batch = self.client.random_composites(self.cli.digits, self.cli.batch)?;
+            if batch.is_empty() {
+                bail!("factordb returned no {}-digit composites", self.cli.digits);
+            }
+            for number in batch {
+                if limit.is_some_and(|limit| done >= limit) {
+                    return Ok(());
+                }
+                if self.work(&number, true)? {
+                    done += 1;
+                }
+            }
+        }
+    }
+
+    /// Returns whether ECM ran, so skipped numbers do not count towards `count`.
+    fn work(&mut self, expr: &str, skip_exhausted: bool) -> Result<bool> {
+        let info = self.client.number(expr)?;
+        let id = info.id();
+        let label = format!("{} ({} digits, id {id})", abbreviate(&info.term), info.digits);
+
+        let skip_reason = if info.status != "C" {
+            Some(format!("status is {}, not C", info.status))
+        } else if info.decimal_omitted {
+            Some("factordb did not return its decimal expansion".to_string())
+        } else if skip_exhausted && self.exhausted.contains(&id) {
+            Some(format!("ECM already ran {} s on it without success", self.cli.timeout))
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            println!("skip  {label}: {reason}");
+            self.state.log(&Record {
+                time: now(),
+                id: Some(id),
+                number: info.term,
+                status: info.status,
+                outcome: Outcome::Skipped,
+                factors: vec![],
+                seconds: 0.0,
+                timeout_secs: self.cli.timeout,
+                reported: false,
+            })?;
+            return Ok(false);
+        }
+
+        let n: BigUint = info.term.parse().context("factordb returned a non-decimal term")?;
+        let start = Instant::now();
+        let result = ecm::factor(&self.cli.ecm, &n, start + Duration::from_secs(self.cli.timeout))?;
+        let seconds = start.elapsed().as_secs_f64();
+
+        let factors: Vec<String> = result.reportable(&n).iter().map(ToString::to_string).collect();
+        let outcome = if factors.is_empty() {
+            Outcome::NoFactor
+        } else if result.composites.is_empty() {
+            Outcome::FullyFactored
+        } else {
+            Outcome::PartlyFactored
+        };
+
+        let reported = !factors.is_empty() && !self.cli.dry_run;
+        if reported {
+            self.client.report(id, &factors)?;
+        }
+        if outcome == Outcome::NoFactor {
+            self.exhausted.insert(id);
+        }
+
+        let summary = match outcome {
+            Outcome::NoFactor => format!("no factor in {seconds:.1} s"),
+            _ => format!(
+                "{} in {seconds:.1} s: {}{}",
+                if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
+                factors.join(" "),
+                if reported { " (reported)" } else { " (not reported: --dry-run)" }
+            ),
+        };
+        println!("{:<5} {label}: {summary}", if factors.is_empty() { "none" } else { "found" });
+
+        self.state.log(&Record {
+            time: now(),
+            id: Some(id),
+            number: info.term,
+            status: info.status,
+            outcome,
+            factors,
+            seconds,
+            timeout_secs: self.cli.timeout,
+            reported,
+        })?;
+        Ok(true)
+    }
+}
+
+fn abbreviate(term: &str) -> String {
+    if term.len() <= 20 {
+        term.to_string()
+    } else {
+        format!("{}...{}", &term[..8], &term[term.len() - 8..])
+    }
+}
