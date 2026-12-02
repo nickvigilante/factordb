@@ -102,7 +102,7 @@ impl Hybrid {
         if method == Method::Rusqsieve {
             return Ok(siqs::factor(n, deadline, true));
         }
-        let ecm_deadline = deadline.min(Instant::now() + self.ecm_budget.for_number(n));
+        let ecm_deadline = Instant::now().checked_add(self.ecm_budget.for_number(n)).map_or(deadline, |t| t.min(deadline));
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;
         let mut factorization = Factorization { primes: after_ecm.primes, composites: vec![] };
         for composite in after_ecm.composites {

@@ -51,7 +51,7 @@ struct Cli {
 
     /// With --ecm-secs auto, the share of the sieve's predicted time to spend
     /// on ECM first.
-    #[arg(long, default_value_t = 0.3, global = true)]
+    #[arg(long, default_value_t = 0.3, value_parser = parse_fraction, global = true)]
     ecm_fraction: f64,
 
     /// Factor one number in this many again with the other engine and flag any
@@ -283,6 +283,13 @@ fn run(cli: &Cli) -> Result<()> {
     Pipeline::new(client, db, settings)?.run(source, engine)
 }
 
+fn parse_fraction(s: &str) -> std::result::Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(f) if (0.0..=10.0).contains(&f) => Ok(f),
+        _ => Err(format!("{s:?} is not a share between 0 and 10")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EcmSecs {
     Auto,
@@ -294,7 +301,8 @@ fn parse_ecm_secs(s: &str) -> std::result::Result<EcmSecs, String> {
         return Ok(EcmSecs::Auto);
     }
     match s.parse::<f64>() {
-        Ok(secs) if secs >= 0.0 && secs.is_finite() => Ok(EcmSecs::Fixed(secs)),
+        // Capped at a year so the Duration conversion cannot panic.
+        Ok(secs) if (0.0..=31_536_000.0).contains(&secs) => Ok(EcmSecs::Fixed(secs)),
         _ => Err(format!("{s:?} is neither `auto` nor a number of seconds")),
     }
 }
@@ -405,6 +413,10 @@ mod tests {
         assert_eq!(ecm_secs(&["factordb", "stats"]), Ok(EcmSecs::Auto));
         assert_eq!(ecm_secs(&["factordb", "stats", "--ecm-secs", "2.5"]), Ok(EcmSecs::Fixed(2.5)));
         assert!(ecm_secs(&["factordb", "stats", "--ecm-secs", "-1"]).is_err());
+        assert!(ecm_secs(&["factordb", "stats", "--ecm-secs", "1e300"]).is_err());
+        for bad in ["nan", "inf", "-0.1", "11"] {
+            assert!(Cli::try_parse_from(["factordb", "stats", "--ecm-fraction", bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

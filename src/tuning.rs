@@ -23,10 +23,17 @@ pub fn sieve_secs(digits: u32) -> f64 {
     REFERENCE_SECS * (GROWTH_PER_DIGIT * (f64::from(digits) - REFERENCE_DIGITS)).exp()
 }
 
+/// Longest ECM pass `ecm_time` returns. The prediction overflows to infinity
+/// for numbers of about 1,500 digits, and the caller adds this to `Instant::now()`,
+/// so it must stay finite and modest; the per-number timeout cuts it anyway.
+const MAX_ECM_SECS: f64 = 86_400.0;
+
 /// A share of the predicted sieve time, for the hybrid engine's GMP-ECM pass.
 /// ECM stops early when it fully factors the number.
 pub fn ecm_time(digits: u32, fraction: f64) -> Duration {
-    Duration::from_secs_f64((sieve_secs(digits) * fraction).max(0.0))
+    let secs = sieve_secs(digits) * fraction;
+    // NaN fails both comparisons in `clamp`'s ordering, so it is handled first.
+    Duration::from_secs_f64(if secs.is_nan() { 0.0 } else { secs.clamp(0.0, MAX_ECM_SECS) })
 }
 
 /// Numbers of one size whose hardest factor had one size, and their mean time.
@@ -116,6 +123,16 @@ mod tests {
             let ratio = sieve_secs(digits) / measured;
             assert!((0.6..1.6).contains(&ratio), "{digits} digits: model {} vs {measured}", sieve_secs(digits));
         }
+    }
+
+    #[test]
+    fn ecm_time_stays_finite_for_any_input() {
+        let cap = Duration::from_secs_f64(MAX_ECM_SECS);
+        assert_eq!(ecm_time(5_000, 0.3), cap);
+        assert_eq!(ecm_time(u32::MAX, 0.3), cap);
+        assert_eq!(ecm_time(70, f64::INFINITY), cap);
+        assert_eq!(ecm_time(70, f64::NAN), Duration::ZERO);
+        assert_eq!(ecm_time(70, -1.0), Duration::ZERO);
     }
 
     #[test]
