@@ -55,8 +55,11 @@ factordb is a free service, and its [limits page](https://factordb.com/limits.ph
 ## Credit
 
 Every report asks for credit, so a run fails at startup unless it finds a factordb user token or is given `--anonymous`.
-The worker sends the token as `X-Fdb-User-Token` and stops if factordb accepts a report without crediting it, so a bad token cannot go unnoticed.
+The worker sends the token as `X-Fdb-User-Token` and checks it with factordb's `whoami` before doing any work, so a bad token stops the run at startup.
 A `--dry-run` reports nothing and needs no token.
+
+factordb only credits a factor when both it and the cofactor it leaves are new to the database and have at least 30 digits.
+Most quick ECM finds are smaller than that, so `(reported, 0 credited)` is the usual result and not an error; the count is also kept as `credited` in `results.jsonl`.
 
 The worker looks for the token in two places, in this order:
 

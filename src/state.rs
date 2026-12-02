@@ -45,6 +45,8 @@ pub struct Record {
     pub seconds: f64,
     pub timeout_secs: u64,
     pub reported: bool,
+    #[serde(default)]
+    pub credited: u64,
 }
 
 pub fn now() -> u64 {
@@ -155,6 +157,7 @@ mod tests {
             seconds: 0.0,
             timeout_secs,
             reported: false,
+            credited: 0,
         }
     }
 
