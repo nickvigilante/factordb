@@ -73,6 +73,30 @@ impl EcmTime {
     }
 }
 
+/// How much of rusqsieve's own ECM the rusqsieve method runs before its sieve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RsqBudget {
+    Fixed(EcmBudget),
+    /// Search to this ratio of the number's digits, with the standard B1 and
+    /// curve count for that factor size.
+    Auto { ratio: f64 },
+}
+
+/// The ratio a sweep at 60, 70 and 80 digits found fastest.
+pub const DEFAULT_RSQ_RATIO: f64 = 0.27;
+
+impl RsqBudget {
+    pub fn for_number(self, n: &BigUint) -> EcmBudget {
+        match self {
+            RsqBudget::Fixed(budget) => budget,
+            RsqBudget::Auto { ratio } => {
+                let (b1, curves) = tuning::budget_for(tuning::target_factor_digits(n.to_string().len() as u32, ratio));
+                EcmBudget::new(b1, curves).expect("the standard levels are all above zero")
+            }
+        }
+    }
+}
+
 pub struct Hybrid {
     pub method: Method,
     pub ecm: PathBuf,
@@ -81,8 +105,7 @@ pub struct Hybrid {
     pub check_every: u64,
     /// The cross-check's own time limit, separate from the number's.
     pub check_timeout: Duration,
-    /// rusqsieve's own curves for the rusqsieve method.
-    pub rsq_curves: Curves,
+    pub rsq_budget: RsqBudget,
     jobs: AtomicU64,
 }
 
@@ -94,16 +117,13 @@ impl Hybrid {
             ecm_budget,
             check_every,
             check_timeout,
-            rsq_curves: Curves::Default,
+            rsq_budget: RsqBudget::Auto { ratio: DEFAULT_RSQ_RATIO },
             jobs: AtomicU64::new(0),
         }
     }
 
-    /// Gives the rusqsieve method a larger ECM budget than rusqsieve's default.
-    pub fn with_rsq_budget(mut self, budget: Option<EcmBudget>) -> Self {
-        if let Some(budget) = budget {
-            self.rsq_curves = Curves::Budget(budget);
-        }
+    pub fn with_rsq_budget(mut self, budget: RsqBudget) -> Self {
+        self.rsq_budget = budget;
         self
     }
 
@@ -121,7 +141,7 @@ impl Hybrid {
 
     pub fn factor_with(&self, method: Method, n: &BigUint, deadline: Instant) -> Result<Factorization> {
         if method == Method::Rusqsieve {
-            return Ok(siqs::factor(n, deadline, self.rsq_curves));
+            return Ok(siqs::factor(n, deadline, Curves::Budget(self.rsq_budget.for_number(n))));
         }
         let ecm_deadline = Instant::now().checked_add(self.ecm_budget.for_number(n)).map_or(deadline, |t| t.min(deadline));
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;

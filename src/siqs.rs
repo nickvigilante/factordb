@@ -22,8 +22,6 @@ type Wide = Natural<8>;
 pub enum Curves {
     /// None: right after a GMP-ECM pass, more curves are wasted.
     Off,
-    /// rusqsieve's cheap default, about 15-digit factors.
-    Default,
     /// A caller-chosen bound and curve count.
     Budget(EcmBudget),
 }
@@ -40,7 +38,6 @@ pub fn factor(n: &BigUint, deadline: Instant, curves: Curves) -> Factorization {
         .with_parallelism(Parallelism::threads(1).expect("one thread is a valid count"));
     let config = match curves {
         Curves::Off => config.with_ecm(false),
-        Curves::Default => config.with_ecm(true),
         Curves::Budget(budget) => config.with_ecm_budget(budget),
     };
     let cancel_after_deadline = |_: &rusqsieve::ProgressSnapshot| {
