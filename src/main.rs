@@ -1,5 +1,6 @@
 mod arith;
 mod client;
+mod db;
 mod ecm;
 mod hybrid;
 mod pipeline;
@@ -65,10 +66,19 @@ struct Cli {
     #[arg(long, default_value = "ecm", global = true)]
     ecm: PathBuf,
 
-    /// Where the lockout file and results log live.
+    /// Where the lockout file and the results database live.
     /// Defaults to $XDG_STATE_HOME/factordb or ~/.local/state/factordb.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
+
+    /// Size limit for the results database, in megabytes. Old rows are deleted
+    /// early to stay under it, and the run stops if that is not enough.
+    #[arg(long, default_value_t = 256, global = true)]
+    max_db_mb: u64,
+
+    /// Hours to keep submitted and cancelled numbers in the database.
+    #[arg(long, default_value_t = 24.0, global = true)]
+    retain_hours: f64,
 
     /// Factor but do not report anything to factordb.
     #[arg(long, global = true)]
@@ -190,7 +200,9 @@ fn run(cli: &Cli) -> Result<()> {
         max_quota: cli.max_quota,
         dry_run: cli.dry_run,
         engine_name: hybrid::NAME,
+        retain: Duration::from_secs_f64(cli.retain_hours.max(0.0) * 3600.0),
     };
+    let db = db::Db::open(&state.dir().join("factordb.sqlite"), cli.max_db_mb.max(1) * 1_000_000)?;
     let hybrid = hybrid::Hybrid::new(
         cli.ecm.clone(),
         Duration::from_secs_f64(cli.ecm_secs.max(0.0)),
@@ -198,7 +210,7 @@ fn run(cli: &Cli) -> Result<()> {
         Duration::from_secs(cli.timeout),
     );
     let engine: Engine = Arc::new(move |n, deadline| hybrid.factor(n, deadline));
-    Pipeline::new(client, state, settings)?.run(source, engine)
+    Pipeline::new(client, db, settings)?.run(source, engine)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
