@@ -15,9 +15,8 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use num_bigint::BigUint;
 
-use crate::arith::is_probable_prime;
 use crate::client::Client;
-use crate::db::{Claim, Db, Finished, NewNumber, Status};
+use crate::db::{Claim, Db, Factor, Finished, NewNumber, Status};
 use crate::ecm::Factorization;
 use crate::state::{CrossCheck, Verdict};
 
@@ -294,8 +293,7 @@ impl Pipeline {
         // The thread's time includes the cross-check, which has its own entry.
         let seconds = seconds - check.as_ref().map_or(0.0, |c| c.seconds);
 
-        let reportable = result.reportable(&job.n);
-        let factors: Vec<String> = reportable.iter().map(ToString::to_string).collect();
+        let factors: Vec<String> = result.reportable(&job.n).iter().map(ToString::to_string).collect();
         let fully = result.composites.is_empty();
 
         let disagreed = check.as_ref().is_some_and(|c| c.verdict == Verdict::Disagreed);
@@ -326,9 +324,8 @@ impl Pipeline {
         } else {
             Status::Factored
         };
-        let with_primality: Vec<(String, bool)> =
-            reportable.iter().map(|f| (f.to_string(), is_probable_prime(f))).collect();
-        let finished = Finished { status, factors: &with_primality, seconds, cross_check: check.as_ref() };
+        let rows = Factor::rows(&job.n, &result);
+        let finished = Finished { status, factors: &rows, seconds, cross_check: check.as_ref() };
         self.db.record(job.id, &finished, now_ms())?;
 
         let reported = !factors.is_empty() && !self.settings.dry_run && !disagreed;

@@ -13,9 +13,32 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use num_bigint::BigUint;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
+use crate::ecm::Factorization;
 use crate::state::CrossCheck;
+
+/// Brings a database written by an older version up to `SCHEMA_VERSION`.
+/// `SCHEMA` has already created anything missing, so only columns added to
+/// existing tables need handling here.
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        let has_exponent: bool = conn.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('factors') WHERE name = 'exponent'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_exponent {
+            conn.execute_batch(
+                "ALTER TABLE factors ADD COLUMN exponent INTEGER NOT NULL DEFAULT 1 CHECK (exponent >= 1)",
+            )?;
+        }
+    }
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS numbers (
@@ -33,16 +56,48 @@ CREATE TABLE IF NOT EXISTS numbers (
 );
 CREATE INDEX IF NOT EXISTS numbers_by_status ON numbers (status, modified);
 
--- One row per distinct factor found, prime or not. The index on the factor
--- answers which numbers share a factor.
+-- One row per distinct factor found, prime or not, with how many times it
+-- divides the number, so the product of factor^exponent over a number's rows
+-- is the number itself. The index on the factor answers which numbers share
+-- a factor.
 CREATE TABLE IF NOT EXISTS factors (
     number_id INTEGER NOT NULL REFERENCES numbers (id) ON DELETE CASCADE,
     factor    TEXT    NOT NULL,
     prime     INTEGER NOT NULL,
+    exponent  INTEGER NOT NULL DEFAULT 1 CHECK (exponent >= 1),
     PRIMARY KEY (number_id, factor)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS factors_by_value ON factors (factor);
 ";
+
+/// Bumped whenever the schema changes; see `migrate`.
+const SCHEMA_VERSION: i64 = 1;
+
+/// One distinct factor of a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Factor {
+    pub value: String,
+    /// A probable prime, as opposed to a composite cofactor left unsplit.
+    pub prime: bool,
+    pub exponent: u32,
+}
+
+impl Factor {
+    /// The distinct factors in a factorization, with their multiplicities.
+    /// The number itself, when nothing split it, is not a factor.
+    pub fn rows(n: &BigUint, f: &Factorization) -> Vec<Factor> {
+        let mut rows: Vec<Factor> = Vec::new();
+        let tagged = f.primes.iter().map(|p| (p, true)).chain(f.composites.iter().map(|c| (c, false)));
+        for (value, prime) in tagged.filter(|(value, _)| *value != n) {
+            let value = value.to_string();
+            match rows.iter_mut().find(|row| row.value == value) {
+                Some(row) => row.exponent += 1,
+                None => rows.push(Factor { value, prime, exponent: 1 }),
+            }
+        }
+        rows
+    }
+}
 
 /// When the size limit is hit, rows are trimmed down to this fraction of it,
 /// so the next few results do not trigger another trim straight away.
@@ -100,8 +155,7 @@ pub struct NewNumber<'a> {
 
 pub struct Finished<'a> {
     pub status: Status,
-    /// Each factor found and whether it is a probable prime.
-    pub factors: &'a [(String, bool)],
+    pub factors: &'a [Factor],
     pub seconds: f64,
     pub cross_check: Option<&'a CrossCheck>,
 }
@@ -133,6 +187,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
         let hard_pages = ((max_bytes as f64 * HARD_LIMIT_FACTOR) as u64 / page_size as u64).max(64);
         let _: i64 = conn.query_row(&format!("PRAGMA max_page_count = {hard_pages}"), [], |row| row.get(0))?;
@@ -189,9 +244,9 @@ impl Db {
         tx.execute("DELETE FROM factors WHERE number_id = ?1", [id as i64])?;
         {
             let mut insert =
-                tx.prepare("INSERT OR IGNORE INTO factors (number_id, factor, prime) VALUES (?1, ?2, ?3)")?;
-            for (factor, prime) in result.factors {
-                insert.execute(params![id as i64, factor, prime])?;
+                tx.prepare("INSERT INTO factors (number_id, factor, prime, exponent) VALUES (?1, ?2, ?3, ?4)")?;
+            for factor in result.factors {
+                insert.execute(params![id as i64, factor.value, factor.prime, factor.exponent])?;
             }
         }
         tx.commit()?;
@@ -303,7 +358,10 @@ mod tests {
     }
 
     fn finish(db: &mut Db, id: u64, status: Status, now_ms: u64) {
-        let factors = [("7".to_string(), true), ("143".to_string(), false)];
+        let factors = [
+            Factor { value: "7".into(), prime: true, exponent: 1 },
+            Factor { value: "143".into(), prime: false, exponent: 1 },
+        ];
         let result = Finished { status, factors: &factors, seconds: 1.0, cross_check: None };
         db.record(id, &result, now_ms).unwrap();
     }
@@ -331,6 +389,66 @@ mod tests {
         finish(&mut db, 1, Status::Flagged, 6);
         assert!(matches!(db.claim(&number(1, 60), true, 7).unwrap(), Claim::Tried(_)));
         assert_eq!(db.claim(&number(1, 60), false, 8).unwrap(), Claim::Claimed);
+    }
+
+    fn big(s: &str) -> BigUint {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn rows_count_repeated_factors() {
+        // 3^2 * 7^3 * 1001 with 1001 left unsplit: 3087 * 1001 = 3090087.
+        let n = big("3090087");
+        let f = Factorization {
+            primes: vec![big("3"), big("3"), big("7"), big("7"), big("7")],
+            composites: vec![big("1001")],
+        };
+        let rows = Factor::rows(&n, &f);
+        assert_eq!(
+            rows,
+            [
+                Factor { value: "3".into(), prime: true, exponent: 2 },
+                Factor { value: "7".into(), prime: true, exponent: 3 },
+                Factor { value: "1001".into(), prime: false, exponent: 1 },
+            ]
+        );
+        let product: BigUint = rows.iter().map(|r| big(&r.value).pow(r.exponent)).product();
+        assert_eq!(product, n);
+        let unsplit = Factorization { primes: vec![], composites: vec![n.clone()] };
+        assert!(Factor::rows(&n, &unsplit).is_empty());
+    }
+
+    #[test]
+    fn exponents_are_stored() {
+        let mut db = temp_db("exponent", 10_000_000);
+        db.claim(&number(1, 60), true, 0).unwrap();
+        let factors = [Factor { value: "7".into(), prime: true, exponent: 2 }];
+        let result = Finished { status: Status::Factored, factors: &factors, seconds: 0.0, cross_check: None };
+        db.record(1, &result, 1).unwrap();
+        let exponent: i64 =
+            db.conn.query_row("SELECT exponent FROM factors WHERE number_id = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(exponent, 2);
+    }
+
+    #[test]
+    fn migrates_a_database_without_exponents() {
+        let dir = std::env::temp_dir().join(format!("factordb-db-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.sqlite");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE factors (number_id INTEGER NOT NULL, factor TEXT NOT NULL, prime INTEGER NOT NULL,
+                                   PRIMARY KEY (number_id, factor)) WITHOUT ROWID;
+             INSERT INTO factors VALUES (1, '7', 1);",
+        )
+        .unwrap();
+        drop(old);
+        let db = Db::open(&path, 10_000_000).unwrap();
+        let exponent: i64 = db.conn.query_row("SELECT exponent FROM factors", [], |row| row.get(0)).unwrap();
+        assert_eq!(exponent, 1);
+        let version: i64 = db.conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]
