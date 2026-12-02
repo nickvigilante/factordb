@@ -67,20 +67,58 @@ pub fn factor(ecm: &Path, n: &BigUint, deadline: Instant) -> Result<Factorizatio
     Ok(result)
 }
 
+/// GMP-ECM's exit status when a curve found every prime factor at once.
+const EXIT_INPUT_FOUND: i32 = 8;
+
+const TRIAL_DIVISION_LIMIT: u32 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Attempt {
+    Factor(BigUint),
+    Nothing,
+    WholeNumber,
+    TimedOut,
+}
+
+/// Bounds for a schedule position. Negative positions sit below the table,
+/// for numbers whose factors are all so small that the table's bounds find
+/// them together.
+fn level_params(level: i32) -> (u64, u32) {
+    if level >= 0 {
+        LEVELS[(level as usize).min(LEVELS.len() - 1)]
+    } else {
+        ((LEVELS[0].0 >> (2 * level.unsigned_abs())).max(10), LEVELS[0].1)
+    }
+}
+
+/// A small prime factor of `n` below the trial-division limit, if any.
+fn trial_factor(n: &BigUint) -> Option<BigUint> {
+    (2..TRIAL_DIVISION_LIMIT)
+        .map(BigUint::from)
+        .find(|d| is_proper_divisor(d, n))
+}
+
 fn find_factor(ecm: &Path, n: &BigUint, deadline: Instant) -> Result<Option<BigUint>> {
-    let mut levels = LEVELS.iter().chain(std::iter::repeat(&LEVELS[LEVELS.len() - 1]));
+    if let Some(f) = trial_factor(n) {
+        return Ok(Some(f));
+    }
+    let mut level = 0i32;
     loop {
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        let &(b1, curves) = levels.next().expect("the level iterator is infinite");
-        if let Some(f) = run_ecm(ecm, n, b1, curves, deadline)? {
-            return Ok(Some(f));
+        let (b1, curves) = level_params(level);
+        match run_ecm(ecm, n, b1, curves, deadline)? {
+            Attempt::Factor(f) => return Ok(Some(f)),
+            Attempt::TimedOut => return Ok(None),
+            Attempt::Nothing => level = (level + 1).min(LEVELS.len() as i32 - 1),
+            // A larger bound would only make this more likely, so step down.
+            Attempt::WholeNumber => level = (level - 1).max(-8),
         }
     }
 }
 
-fn run_ecm(ecm: &Path, n: &BigUint, b1: u64, curves: u32, deadline: Instant) -> Result<Option<BigUint>> {
+fn run_ecm(ecm: &Path, n: &BigUint, b1: u64, curves: u32, deadline: Instant) -> Result<Attempt> {
     let mut child = Command::new(ecm)
         .args(["-q", "-one", "-c", &curves.to_string(), &b1.to_string()])
         .stdin(Stdio::piped())
@@ -96,11 +134,11 @@ fn run_ecm(ecm: &Path, n: &BigUint, b1: u64, curves: u32, deadline: Instant) -> 
         .write_all(format!("{n}\n").as_bytes())?;
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if child.wait_timeout(remaining)?.is_none() {
+    let Some(status) = child.wait_timeout(remaining)? else {
         child.kill()?;
         child.wait()?;
-        return Ok(None);
-    }
+        return Ok(Attempt::TimedOut);
+    };
 
     let mut output = String::new();
     child
@@ -108,7 +146,11 @@ fn run_ecm(ecm: &Path, n: &BigUint, b1: u64, curves: u32, deadline: Instant) -> 
         .take()
         .expect("stdout is piped")
         .read_to_string(&mut output)?;
-    Ok(parse_factor(&output, n))
+    Ok(match parse_factor(&output, n) {
+        Some(f) => Attempt::Factor(f),
+        None if status.code() == Some(EXIT_INPUT_FOUND) => Attempt::WholeNumber,
+        None => Attempt::Nothing,
+    })
 }
 
 /// ECM's exit code and output layout vary with what it found, but in every
@@ -187,5 +229,36 @@ mod tests {
         let n = big("147573952589676412927");
         let result = factor(&ecm, &n, Instant::now()).unwrap();
         assert_eq!(result.composites, vec![n]);
+    }
+
+    #[test]
+    fn schedule_steps_below_the_table() {
+        assert_eq!(level_params(0), LEVELS[0]);
+        assert_eq!(level_params(99), LEVELS[LEVELS.len() - 1]);
+        assert_eq!(level_params(-1), (500, 25));
+        assert_eq!(level_params(-2), (125, 25));
+        assert_eq!(level_params(-8), (10, 25));
+    }
+
+    #[test]
+    fn trial_division_finds_tiny_factors() {
+        assert_eq!(trial_factor(&big("91")), Some(big("7")));
+        assert_eq!(trial_factor(&big("1000000016000000063")), None);
+    }
+
+    /// Three 7-digit primes: larger bounds tend to find all three on one
+    /// curve, so ECM reports the input itself. This took the whole timeout
+    /// before the schedule learned to step down.
+    #[test]
+    fn factors_number_whose_factors_ecm_finds_together() {
+        let Some(ecm) = ecm_path() else {
+            return;
+        };
+        let n = big("24607712723920796417");
+        let start = Instant::now();
+        let result = factor(&ecm, &n, start + Duration::from_secs(30)).unwrap();
+        assert!(result.composites.is_empty(), "left {:?}", result.composites);
+        assert_eq!(result.primes.len(), 3);
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
     }
 }
