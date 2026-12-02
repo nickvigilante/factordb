@@ -100,6 +100,19 @@ struct Download {
 }
 
 #[derive(Debug, Deserialize)]
+struct PrimoBatch {
+    numbers: Vec<UncertifiedPrp>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UncertifiedPrp {
+    pub fid: u64,
+    pub digits: u64,
+    /// The value in base 16, as in a Primo input file.
+    pub hex: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Account {
     pub found: bool,
     pub login: Option<String>,
@@ -387,6 +400,24 @@ impl Client {
         };
         let result = self.call("whoami", json!({"session": token}))?;
         Ok(Some(serde_json::from_value(result).context("unexpected whoami response")?))
+    }
+
+    /// The smallest PRPs from `digits` digits up that have no certificate yet,
+    /// with their values.
+    pub fn uncertified_prps(&mut self, digits: u64, count: u32) -> Result<Vec<UncertifiedPrp>> {
+        let result = self.call("primo_batch", json!({"digits": digits, "count": count}))?;
+        Ok(serde_json::from_value::<PrimoBatch>(result).context("unexpected primo_batch response")?.numbers)
+    }
+
+    /// Uploads a primality certificate; factordb reads which number it proves
+    /// from the text and credits the token's account. Returns the response,
+    /// which factordb documents only as `{ ok, ... }`.
+    pub fn upload_certificate(&mut self, text: &str) -> Result<Value> {
+        let response = self.call("upload_certificate", json!({"data": text}))?;
+        if response.get("ok").and_then(Value::as_bool) != Some(true) {
+            bail!("factordb did not accept the certificate: {response}");
+        }
+        Ok(response)
     }
 
     /// Returns how many of the factors factordb credited to the account.

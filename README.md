@@ -1,13 +1,14 @@
 # factordb
 
 A small worker that takes composite numbers from [factordb.com](https://factordb.com), factors them locally with [GMP-ECM](https://gitlab.inria.fr/zimmerma/ecm) and the [rusqsieve](https://crates.io/crates/rusqsieve) quadratic sieve, and reports the factors it finds.
-It can also ask factordb to prove probable primes and to test untested numbers.
+It can also ask factordb to prove probable primes and to test untested numbers, and can write and upload primality certificates for the PRPs factordb cannot prove itself.
 
 ## Requirements
 
 - Rust (stable) to build.
 - GMP-ECM on `PATH`, or passed with `--ecm`, for the default `hybrid` engine. On macOS: `brew install gmp-ecm`; on Debian or Ubuntu: `apt install gmp-ecm`.
   With `--engine rusqsieve --cross-check 0` nothing outside the binary is needed.
+- For `certify` only, `ecpp` from [CM](https://www.multiprecision.org/cm/) 0.4.4 or later (see [Primality certificates](#primality-certificates)).
 
 ## Usage
 
@@ -115,7 +116,24 @@ Both draw on factordb's background budget of 600 s per 30 minutes, so each check
 Proofs of large PRPs can take over an hour of server time, which is why `prove` caps the size with `--max-digits`.
 Their results go to `primality.jsonl` in the state directory.
 
-PRPs that none of those tests can settle need an external primality certificate, such as one from Primo, uploaded to factordb; the worker does not generate certificates.
+## Primality certificates
+
+PRPs that none of those tests can settle stay PRPs until someone uploads a primality certificate for them, and `certify` writes and uploads those certificates:
+
+```bash
+# Prove 10 PRPs of at least 1500 digits, up to 2 hours each, and upload the certificates.
+./target/release/factordb certify 10
+
+# Keep the certificates in the state directory instead of uploading them.
+./target/release/factordb certify 1 --dry-run
+```
+
+It asks factordb for the smallest uncertified PRPs from `--min-digits` up and works through them in random order, so several workers rarely pick the same number.
+Each is proved with `ecpp` from [CM](https://www.multiprecision.org/cm/), which checks its own certificate before the worker uploads the Primo-format copy; the worker also confirms the certificate names the right number and that the number is still a PRP.
+factordb stores and verifies CM's certificates like Primo's: a 1500-digit PRP took 5.4 minutes to prove on an M3 Pro and showed as proven straight after the upload.
+The default of 1500 digits is above the range others are working, where a 1369-digit PRP was certified elsewhere while the worker was still proving it.
+`ecpp` needs about 1 GB of memory, and the [Dockerfile](Dockerfile) builds it in; elsewhere, build CM from its signed release and pass its path with `--program` if it is not on `PATH`.
+`--generator` picks the program, and CM is the only one so far.
 
 ## How it works
 
