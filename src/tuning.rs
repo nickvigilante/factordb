@@ -53,7 +53,7 @@ pub fn measure_slowdown() -> Option<f64> {
     let mut secs = Vec::with_capacity(CALIBRATION_RUNS);
     for _ in 0..CALIBRATION_RUNS {
         let start = Instant::now();
-        let result = siqs::factor(&n, start + Duration::from_secs(60), false);
+        let result = siqs::factor(&n, start + Duration::from_secs(60), siqs::Curves::Off);
         if result.primes != expected {
             return None;
         }

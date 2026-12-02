@@ -1032,8 +1032,7 @@ dependencies = [
 [[package]]
 name = "rusqsieve"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86ab9802fbd93690a053dc0630fffe33d1f3f1625d7d6345ec82d74be9d8d11c"
+source = "git+https://github.com/nickvigilante/rusqsieve?branch=ecm-budget#36cc410bafcf7611d64085f3767e015bcda7f9c5"
 
 [[package]]
 name = "rustc-hash"

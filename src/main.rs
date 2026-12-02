@@ -67,6 +67,15 @@ struct Cli {
     #[arg(long, default_value_t = 20, global = true)]
     cross_check: u64,
 
+    /// Stage 1 bound for rusqsieve's own ECM with --engine rusqsieve, instead
+    /// of its cheap default. Needs --rsq-curves too. 11000 suits 20-digit factors.
+    #[arg(long, requires = "rsq_curves", global = true)]
+    rsq_b1: Option<u64>,
+
+    /// Curves for rusqsieve's own ECM with --engine rusqsieve. Needs --rsq-b1.
+    #[arg(long, requires = "rsq_b1", global = true)]
+    rsq_curves: Option<u32>,
+
     /// Numbers to factor at the same time, each on its own thread. Only one thread
     /// talks to factordb, so more threads do not mean more requests at once.
     #[arg(long, default_value_t = 1, global = true)]
@@ -212,6 +221,13 @@ fn run(cli: &Cli) -> Result<()> {
             slowdown: if factors_numbers { sieve_slowdown(cli.sieve_slowdown) } else { 1.0 },
         },
     };
+    let rsq_budget = match (cli.rsq_b1, cli.rsq_curves) {
+        (Some(b1), Some(curves)) => match siqs::EcmBudget::new(b1, curves) {
+            Some(budget) => Some(budget),
+            None => bail!("--rsq-b1 and --rsq-curves must both be above zero"),
+        },
+        _ => None,
+    };
     let new_engine = |method: Method, check_every: u64| {
         hybrid::Hybrid::new(
             method,
@@ -220,6 +236,7 @@ fn run(cli: &Cli) -> Result<()> {
             check_every,
             Duration::from_secs(cli.timeout),
         )
+        .with_rsq_budget(rsq_budget)
     };
 
     // A benchmark reports nothing, so it needs no token.

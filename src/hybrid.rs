@@ -21,7 +21,7 @@ use num_bigint::BigUint;
 
 use crate::ecm::{self, Factorization};
 use crate::pipeline::Found;
-use crate::siqs;
+use crate::siqs::{self, Curves, EcmBudget};
 use crate::state::{CrossCheck, Verdict};
 use crate::tuning;
 
@@ -81,12 +81,30 @@ pub struct Hybrid {
     pub check_every: u64,
     /// The cross-check's own time limit, separate from the number's.
     pub check_timeout: Duration,
+    /// rusqsieve's own curves for the rusqsieve method.
+    pub rsq_curves: Curves,
     jobs: AtomicU64,
 }
 
 impl Hybrid {
     pub fn new(method: Method, ecm: PathBuf, ecm_budget: EcmTime, check_every: u64, check_timeout: Duration) -> Self {
-        Self { method, ecm, ecm_budget, check_every, check_timeout, jobs: AtomicU64::new(0) }
+        Self {
+            method,
+            ecm,
+            ecm_budget,
+            check_every,
+            check_timeout,
+            rsq_curves: Curves::Default,
+            jobs: AtomicU64::new(0),
+        }
+    }
+
+    /// Gives the rusqsieve method a larger ECM budget than rusqsieve's default.
+    pub fn with_rsq_budget(mut self, budget: Option<EcmBudget>) -> Self {
+        if let Some(budget) = budget {
+            self.rsq_curves = Curves::Budget(budget);
+        }
+        self
     }
 
     pub fn factor(&self, n: &BigUint, deadline: Instant) -> Result<Found> {
@@ -103,14 +121,14 @@ impl Hybrid {
 
     pub fn factor_with(&self, method: Method, n: &BigUint, deadline: Instant) -> Result<Factorization> {
         if method == Method::Rusqsieve {
-            return Ok(siqs::factor(n, deadline, true));
+            return Ok(siqs::factor(n, deadline, self.rsq_curves));
         }
         let ecm_deadline = Instant::now().checked_add(self.ecm_budget.for_number(n)).map_or(deadline, |t| t.min(deadline));
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;
         let mut factorization = Factorization { primes: after_ecm.primes, composites: vec![] };
         for composite in after_ecm.composites {
             // GMP-ECM already looked for small factors, so rusqsieve's own ECM is skipped.
-            let part = siqs::factor(&composite, deadline, false);
+            let part = siqs::factor(&composite, deadline, Curves::Off);
             factorization.primes.extend(part.primes);
             factorization.composites.extend(part.composites);
         }
