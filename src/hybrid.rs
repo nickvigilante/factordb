@@ -1,13 +1,15 @@
-//! A short GMP-ECM pass, then the sieve, with an occasional cross-check.
+//! The two factoring methods, with an occasional cross-check.
 //!
-//! Most composites in factordb have a factor small enough that ECM finds it
-//! in well under a second, while the sieve would need several seconds for the
-//! whole number. The rest are balanced, where ECM can run for minutes and the
-//! sieve's cost depends only on their size. So ECM gets a short budget and the
-//! sieve finishes whatever is left.
+//! Most composites in factordb have a factor small enough that GMP-ECM finds
+//! it in well under a second, while the sieve would need several seconds for
+//! the whole number. The rest are balanced, where ECM can run for minutes and
+//! the sieve's cost depends only on their size. The hybrid method gives ECM a
+//! short budget and lets the sieve finish whatever is left; the rusqsieve
+//! method uses rusqsieve alone, trading speed on easy numbers for needing no
+//! external program.
 //!
-//! Every `check_every`-th number is also factored from scratch by rusqsieve
-//! alone, as a canary: both results are verified, so they can only differ if
+//! Every `check_every`-th number is also factored from scratch by the other
+//! method, as a canary: both results are verified, so they can only differ if
 //! one of the two methods has a bug.
 
 use std::path::PathBuf;
@@ -22,10 +24,36 @@ use crate::pipeline::Found;
 use crate::siqs;
 use crate::state::{CrossCheck, Verdict};
 
-/// The name recorded in the results log for numbers this engine worked on.
-pub const NAME: &str = "hybrid";
+/// How a number is factored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Method {
+    /// A short GMP-ECM pass, then rusqsieve's sieve on what is left.
+    Hybrid,
+    /// rusqsieve alone, with its own trial division, Pollard rho, ECM and
+    /// sieve. Needs no external program.
+    Rusqsieve,
+}
+
+impl Method {
+    /// The name recorded in the results database.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Hybrid => "hybrid",
+            Method::Rusqsieve => "rusqsieve",
+        }
+    }
+
+    /// The method a sampled number is checked against.
+    fn other(self) -> Self {
+        match self {
+            Method::Hybrid => Method::Rusqsieve,
+            Method::Rusqsieve => Method::Hybrid,
+        }
+    }
+}
 
 pub struct Hybrid {
+    pub method: Method,
     pub ecm: PathBuf,
     pub ecm_budget: Duration,
     /// Cross-check one number in this many; 0 turns the check off.
@@ -36,24 +64,38 @@ pub struct Hybrid {
 }
 
 impl Hybrid {
-    pub fn new(ecm: PathBuf, ecm_budget: Duration, check_every: u64, check_timeout: Duration) -> Self {
-        Self { ecm, ecm_budget, check_every, check_timeout, jobs: AtomicU64::new(0) }
+    pub fn new(method: Method, ecm: PathBuf, ecm_budget: Duration, check_every: u64, check_timeout: Duration) -> Self {
+        Self { method, ecm, ecm_budget, check_every, check_timeout, jobs: AtomicU64::new(0) }
     }
 
     pub fn factor(&self, n: &BigUint, deadline: Instant) -> Result<Found> {
+        let mut factorization = self.factor_with(self.method, n, deadline)?;
+        let check = if self.sampled() {
+            let start = Instant::now();
+            let other = self.factor_with(self.method.other(), n, start + self.check_timeout)?;
+            Some(settle(n, &mut factorization, other, start.elapsed().as_secs_f64()))
+        } else {
+            None
+        };
+        Ok(Found { factorization, check })
+    }
+
+    pub fn factor_with(&self, method: Method, n: &BigUint, deadline: Instant) -> Result<Factorization> {
+        if method == Method::Rusqsieve {
+            return Ok(siqs::factor(n, deadline, true));
+        }
         let ecm_deadline = deadline.min(Instant::now() + self.ecm_budget);
         let after_ecm = ecm::factor(&self.ecm, n, ecm_deadline)?;
         let mut factorization = Factorization { primes: after_ecm.primes, composites: vec![] };
         for composite in after_ecm.composites {
+            // GMP-ECM already looked for small factors, so rusqsieve's own ECM is skipped.
             let part = siqs::factor(&composite, deadline, false);
             factorization.primes.extend(part.primes);
             factorization.composites.extend(part.composites);
         }
         factorization.primes.sort();
         factorization.composites.sort();
-
-        let check = self.sampled().then(|| cross_check(n, &mut factorization, self.check_timeout));
-        Ok(Found { factorization, check })
+        Ok(factorization)
     }
 
     fn sampled(&self) -> bool {
@@ -61,12 +103,9 @@ impl Hybrid {
     }
 }
 
-/// Factors `n` again with rusqsieve alone and compares. When the main result
-/// stopped short and the check finished, the check's result replaces it.
-fn cross_check(n: &BigUint, main: &mut Factorization, timeout: Duration) -> CrossCheck {
-    let start = Instant::now();
-    let other = siqs::factor(n, start + timeout, true);
-    let seconds = start.elapsed().as_secs_f64();
+/// Compares a cross-check with the main result. When the main result stopped
+/// short and the check finished, the check's result replaces it.
+fn settle(n: &BigUint, main: &mut Factorization, other: Factorization, seconds: f64) -> CrossCheck {
     let verdict = compare(n, main, &other);
     let factors = other.primes.iter().chain(&other.composites).map(ToString::to_string).collect();
     if verdict == Verdict::Inconclusive && !main.composites.is_empty() && other.composites.is_empty() {
@@ -119,17 +158,21 @@ mod tests {
     fn check_completes_a_partial_result() {
         let n = big("100000000000031") * big("100000000000067");
         let mut main = Factorization { primes: vec![], composites: vec![n.clone()] };
-        let check = cross_check(&n, &mut main, Duration::from_secs(30));
+        // The rusqsieve method needs no GMP-ECM binary, so this runs anywhere.
+        let engine = Hybrid::new(Method::Rusqsieve, PathBuf::from("ecm"), Duration::ZERO, 0, Duration::ZERO);
+        let other = engine.factor_with(Method::Rusqsieve, &n, Instant::now() + Duration::from_secs(30)).unwrap();
+        let check = settle(&n, &mut main, other, 0.0);
         assert_eq!(check.verdict, Verdict::Inconclusive);
         assert_eq!(main.primes, vec![big("100000000000031"), big("100000000000067")]);
     }
 
     #[test]
     fn samples_every_nth_number() {
-        let hybrid = Hybrid::new(PathBuf::from("ecm"), Duration::ZERO, 3, Duration::ZERO);
+        let new = |every| Hybrid::new(Method::Hybrid, PathBuf::from("ecm"), Duration::ZERO, every, Duration::ZERO);
+        let hybrid = new(3);
         let picks: Vec<bool> = (0..6).map(|_| hybrid.sampled()).collect();
         assert_eq!(picks, [false, false, true, false, false, true]);
-        let never = Hybrid::new(PathBuf::from("ecm"), Duration::ZERO, 0, Duration::ZERO);
+        let never = new(0);
         assert!(!(0..5).any(|_| never.sampled()));
     }
 }
