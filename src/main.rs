@@ -1,21 +1,21 @@
 mod arith;
 mod client;
 mod ecm;
+mod pipeline;
 mod primality;
 mod state;
 mod token;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use num_bigint::BigUint;
 
 use client::{Client, RateLimited};
-use state::{now, Outcome, Record, State};
+use pipeline::{Engine, Pipeline, Settings, Source};
+use state::{now, State};
 
 #[derive(Parser)]
 #[command(version, about = "Factor composites from factordb.com with GMP-ECM and report the factors found")]
@@ -26,6 +26,11 @@ struct Cli {
     /// Seconds of ECM per number before moving on.
     #[arg(long, default_value_t = 60, global = true)]
     timeout: u64,
+
+    /// Numbers to factor at the same time, each on its own thread. Only one thread
+    /// talks to factordb, so more threads do not mean more requests at once.
+    #[arg(long, default_value_t = 1, global = true)]
+    threads: usize,
 
     /// Digit count of the composites to request, or a range such as 20-59. A range is
     /// worked from its low end up, moving on once a size has nothing left to do.
@@ -134,15 +139,10 @@ fn run(cli: &Cli) -> Result<()> {
             None => bail!(token::missing_message()),
         }
     };
-    let mut worker = Worker {
-        client: Client::new(state.clone(), token)?,
-        exhausted: state.exhausted(cli.timeout)?,
-        state,
-        cli,
-    };
+    let mut client = Client::new(state.clone(), token)?;
     // Checked up front because a report's `credited` count is 0 for most finds
     // (see the README), so it cannot reveal a token factordb does not recognise.
-    if let Some(account) = worker.client.whoami()? {
+    if let Some(account) = client.whoami()? {
         if !account.found {
             bail!("factordb did not recognise the token; fix it, or pass --anonymous");
         }
@@ -151,150 +151,32 @@ fn run(cli: &Cli) -> Result<()> {
             account.login.as_deref().unwrap_or("(no login name returned)")
         );
     }
-    worker.check_quota()?;
+    client.ensure_quota(cli.max_quota)?;
 
-    match &cli.mode {
-        Mode::Once { number } => {
-            worker.work(number, false)?;
-        }
-        Mode::Count { count } => worker.run_random(Some(*count))?,
-        Mode::Forever => worker.run_random(None)?,
+    let source = match &cli.mode {
         Mode::Prove { count, max_digits } => {
-            primality::prove(&mut worker.client, &worker.state, *count, *max_digits, cli.max_quota)?
+            return primality::prove(&mut client, &state, *count, *max_digits, cli.max_quota);
         }
         Mode::Unknown { count, max_digits } => {
-            primality::test_unknown(&mut worker.client, &worker.state, *count, *max_digits, cli.max_quota)?
+            return primality::test_unknown(&mut client, &state, *count, *max_digits, cli.max_quota);
         }
-    }
-    Ok(())
-}
+        Mode::Once { number } => Source::One(number.clone()),
+        Mode::Count { count } => Source::Random { limit: Some(*count) },
+        Mode::Forever => Source::Random { limit: None },
+    };
 
-struct Worker<'a> {
-    client: Client,
-    state: State,
-    exhausted: HashSet<u64>,
-    cli: &'a Cli,
-}
-
-impl Worker<'_> {
-    fn check_quota(&mut self) -> Result<()> {
-        self.client.ensure_quota(self.cli.max_quota)
-    }
-
-    fn run_random(&mut self, limit: Option<u64>) -> Result<()> {
-        let DigitRange { min, max } = self.cli.digits;
-        let mut digits = min;
-        let mut done = 0;
-        loop {
-            self.check_quota()?;
-            let batch = self.client.random_composites(digits, self.cli.batch)?;
-            let mut worked = false;
-            for number in &batch {
-                if limit.is_some_and(|limit| done >= limit) {
-                    return Ok(());
-                }
-                if self.work(number, true)? {
-                    done += 1;
-                    worked = true;
-                }
-            }
-            // A random download keeps returning numbers ECM already gave up on,
-            // so a batch with nothing left to try means this size is finished.
-            if !worked {
-                if digits >= max {
-                    println!("no composites of {} digits left to work on", self.cli.digits);
-                    return Ok(());
-                }
-                digits += 1;
-                println!("moving on to {digits}-digit composites");
-            }
-        }
-    }
-
-    /// Returns whether ECM ran, so skipped numbers do not count towards `count`.
-    fn work(&mut self, expr: &str, skip_exhausted: bool) -> Result<bool> {
-        let info = self.client.number(expr)?;
-        let id = info.id();
-        let label = format!("{} ({} digits, id {id})", abbreviate(&info.term), info.digits);
-
-        let skip_reason = if info.status != "C" {
-            Some(format!("status is {}, not C", info.status))
-        } else if info.decimal_omitted {
-            Some("factordb did not return its decimal expansion".to_string())
-        } else if skip_exhausted && self.exhausted.contains(&id) {
-            Some(format!("ECM already ran {} s on it without success", self.cli.timeout))
-        } else {
-            None
-        };
-        if let Some(reason) = skip_reason {
-            println!("skip  {label}: {reason}");
-            self.state.log(&Record {
-                time: now(),
-                id: Some(id),
-                number: info.term,
-                status: info.status,
-                outcome: Outcome::Skipped,
-                factors: vec![],
-                seconds: 0.0,
-                timeout_secs: self.cli.timeout,
-                reported: false,
-                credited: 0,
-            })?;
-            return Ok(false);
-        }
-
-        let n: BigUint = info.term.parse().context("factordb returned a non-decimal term")?;
-        let start = Instant::now();
-        let result = ecm::factor(&self.cli.ecm, &n, start + Duration::from_secs(self.cli.timeout))?;
-        let seconds = start.elapsed().as_secs_f64();
-
-        let factors: Vec<String> = result.reportable(&n).iter().map(ToString::to_string).collect();
-        let outcome = if factors.is_empty() {
-            Outcome::NoFactor
-        } else if result.composites.is_empty() {
-            Outcome::FullyFactored
-        } else {
-            Outcome::PartlyFactored
-        };
-
-        let reported = !factors.is_empty() && !self.cli.dry_run;
-        let credited = if reported { self.client.report(id, &factors)? } else { 0 };
-        if outcome == Outcome::NoFactor {
-            self.exhausted.insert(id);
-        }
-
-        let millis = (seconds * 1000.0).round() as u64;
-        let summary = match outcome {
-            Outcome::NoFactor => format!("no factor in {millis} ms"),
-            _ => format!(
-                "{} in {millis} ms: {}{}",
-                if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
-                factors.join(" "),
-                if !reported {
-                    " (not reported: --dry-run)".to_string()
-                } else if self.client.has_token() {
-                    format!(" (reported, {credited} credited)")
-                } else {
-                    " (reported anonymously)".to_string()
-                }
-            ),
-        };
-        println!("{:<5} {label}: {summary}", if factors.is_empty() { "none" } else { "found" });
-
-        self.state.log(&Record {
-            time: now(),
-            id: Some(id),
-            number: info.term,
-            status: info.status,
-            outcome,
-            factors,
-            seconds,
-            timeout_secs: self.cli.timeout,
-            reported,
-            credited,
-        })?;
-        Ok(true)
-    }
+    let settings = Settings {
+        threads: cli.threads,
+        timeout_secs: cli.timeout,
+        digits_min: cli.digits.min,
+        digits_max: cli.digits.max,
+        batch: cli.batch,
+        max_quota: cli.max_quota,
+        dry_run: cli.dry_run,
+    };
+    let ecm_path = cli.ecm.clone();
+    let engine: Engine = Arc::new(move |n, deadline| ecm::factor(&ecm_path, n, deadline));
+    Pipeline::new(client, state, settings)?.run(source, engine)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,14 +215,6 @@ impl std::fmt::Display for DigitRange {
         } else {
             write!(f, "{}-{}", self.min, self.max)
         }
-    }
-}
-
-fn abbreviate(term: &str) -> String {
-    if term.len() <= 20 {
-        term.to_string()
-    } else {
-        format!("{}...{}", &term[..8], &term[term.len() - 8..])
     }
 }
 
