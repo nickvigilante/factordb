@@ -5,22 +5,67 @@
 //! So the right amount of ECM rises with the number: little in front of a
 //! 2-second sieve, much more in front of a 3-minute one.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use num_bigint::BigUint;
+
+use crate::siqs;
 
 /// Single-thread sieve seconds at `REFERENCE_DIGITS`, and the growth rate per
 /// digit, fitted to rusqsieve on an Apple M3 Pro: 2 s at 60 digits, 17.5 s at
-/// 70, 168 s at 80 and 960 s at 90.
+/// 70, 168 s at 80 and 960 s at 90. Other machines scale these by their
+/// `slowdown`, measured by `measure_slowdown`.
 const REFERENCE_DIGITS: f64 = 70.0;
 const REFERENCE_SECS: f64 = 17.5;
 const GROWTH_PER_DIGIT: f64 = 0.206;
+
+/// A balanced 56-digit semiprime (two 28-digit primes), so only the sieve can
+/// factor it and the time measures the sieve alone.
+const CALIBRATION_NUMBER: &str = "17784468355787141859311673454328047407541130044797456601";
+const CALIBRATION_FACTORS: [&str; 2] = ["3973323228590493410099778523", "4475968183966761876253533787"];
+
+/// Median single-thread seconds the sieve took on `CALIBRATION_NUMBER` on the
+/// machine the model was fitted on.
+const CALIBRATION_REFERENCE_SECS: f64 = 0.40;
+const CALIBRATION_RUNS: usize = 3;
+
+/// Slowdowns outside this range mean the measurement went wrong, not that the
+/// machine is that fast or slow.
+const SLOWDOWN_RANGE: (f64, f64) = (0.1, 20.0);
 
 /// Below this many digits, trial division and Pollard rho find a factor before
 /// ECM matters, so smaller ECM targets are not considered.
 const MIN_TARGET: u32 = 10;
 
-/// Predicted single-thread seconds for the sieve to factor a number of this size.
+/// Predicted single-thread seconds for the sieve to factor a number of this
+/// size on the reference machine.
 pub fn sieve_secs(digits: u32) -> f64 {
     REFERENCE_SECS * (GROWTH_PER_DIGIT * (f64::from(digits) - REFERENCE_DIGITS)).exp()
+}
+
+/// How many times slower this machine's sieve is than the reference machine's,
+/// from the median of a few timed runs on a fixed number. Call it before the
+/// factoring threads start, so it measures one core under the load other
+/// programs put on it. `None` if the sieve failed or the result is implausible.
+pub fn measure_slowdown() -> Option<f64> {
+    let n: BigUint = CALIBRATION_NUMBER.parse().expect("a decimal constant");
+    let expected: Vec<BigUint> = CALIBRATION_FACTORS.iter().map(|p| p.parse().expect("a decimal constant")).collect();
+    let mut secs = Vec::with_capacity(CALIBRATION_RUNS);
+    for _ in 0..CALIBRATION_RUNS {
+        let start = Instant::now();
+        let result = siqs::factor(&n, start + Duration::from_secs(60), false);
+        if result.primes != expected {
+            return None;
+        }
+        secs.push(start.elapsed().as_secs_f64());
+    }
+    secs.sort_by(f64::total_cmp);
+    slowdown_from(secs[secs.len() / 2])
+}
+
+fn slowdown_from(median_secs: f64) -> Option<f64> {
+    let slowdown = median_secs / CALIBRATION_REFERENCE_SECS;
+    (SLOWDOWN_RANGE.0..=SLOWDOWN_RANGE.1).contains(&slowdown).then_some(slowdown)
 }
 
 /// Longest ECM pass `ecm_time` returns. The prediction overflows to infinity
@@ -28,10 +73,12 @@ pub fn sieve_secs(digits: u32) -> f64 {
 /// so it must stay finite and modest; the per-number timeout cuts it anyway.
 const MAX_ECM_SECS: f64 = 86_400.0;
 
-/// A share of the predicted sieve time, for the hybrid engine's GMP-ECM pass.
+/// A share of the predicted sieve time on a machine `slowdown` times slower
+/// than the reference, for the hybrid engine's GMP-ECM pass. ECM slows down by
+/// about as much as the sieve, so the same share buys the same search depth.
 /// ECM stops early when it fully factors the number.
-pub fn ecm_time(digits: u32, fraction: f64) -> Duration {
-    let secs = sieve_secs(digits) * fraction;
+pub fn ecm_time(digits: u32, fraction: f64, slowdown: f64) -> Duration {
+    let secs = sieve_secs(digits) * fraction * slowdown;
     // NaN fails both comparisons in `clamp`'s ordering, so it is handled first.
     Duration::from_secs_f64(if secs.is_nan() { 0.0 } else { secs.clamp(0.0, MAX_ECM_SECS) })
 }
@@ -54,13 +101,13 @@ pub struct FactorClass {
 /// Every other number pays for ECM up to the target, estimated as the slowest
 /// class ECM finished at or below it, and then the predicted sieve time. This is
 /// rough while counts are small, and assumes the recorded times came from runs
-/// that tried ECM first.
-pub fn best_target(digits: u32, classes: &[FactorClass]) -> Option<(u32, f64)> {
+/// that tried ECM first, on a machine `slowdown` times slower than the reference.
+pub fn best_target(digits: u32, classes: &[FactorClass], slowdown: f64) -> Option<(u32, f64)> {
     let total: u64 = classes.iter().map(|c| c.count).sum();
     if total == 0 {
         return None;
     }
-    let sieve = sieve_secs(digits);
+    let sieve = sieve_secs(digits) * slowdown;
     let mut targets: Vec<u32> = classes
         .iter()
         .map(|c| c.hardest_digits.max(MIN_TARGET))
@@ -96,8 +143,33 @@ mod tests {
 
     #[test]
     fn best_target_skips_ecm_when_factors_are_balanced() {
-        assert_eq!(best_target(70, &[class(35, 10, 20.0)]).unwrap().0, 0);
-        assert_eq!(best_target(70, &[]), None);
+        assert_eq!(best_target(70, &[class(35, 10, 20.0)], 1.0).unwrap().0, 0);
+        assert_eq!(best_target(70, &[], 1.0), None);
+    }
+
+    #[test]
+    fn slower_machines_get_proportionally_more_ecm_time() {
+        assert_eq!(ecm_time(70, 0.3, 2.0), ecm_time(70, 0.6, 1.0));
+        // A class ECM finishes in 15 s loses to a 17.5 s sieve here, but wins
+        // against a sieve three times slower.
+        let classes = [class(23, 10, 15.0), class(0, 10, 60.0)];
+        assert_eq!(best_target(70, &classes, 1.0).unwrap().0, 0);
+        assert_eq!(best_target(70, &classes, 3.0).unwrap().0, 23);
+    }
+
+    #[test]
+    fn calibration_rejects_implausible_slowdowns() {
+        assert_eq!(slowdown_from(CALIBRATION_REFERENCE_SECS), Some(1.0));
+        assert_eq!(slowdown_from(CALIBRATION_REFERENCE_SECS * 2.5), Some(2.5));
+        assert_eq!(slowdown_from(0.0), None);
+        assert_eq!(slowdown_from(f64::NAN), None);
+        assert_eq!(slowdown_from(1_000.0), None);
+    }
+
+    #[test]
+    fn measures_this_machine() {
+        let slowdown = measure_slowdown().expect("the calibration number factors");
+        assert!((SLOWDOWN_RANGE.0..=SLOWDOWN_RANGE.1).contains(&slowdown));
     }
 
     #[test]
@@ -112,7 +184,7 @@ mod tests {
             class(28, 14, 21.0),
             class(0, 6, 60.0),
         ];
-        let (target, secs) = best_target(70, &classes).unwrap();
+        let (target, secs) = best_target(70, &classes, 1.0).unwrap();
         assert_eq!(target, 23);
         assert!(secs < sieve_secs(70) / 2.0, "{secs}");
     }
@@ -128,16 +200,17 @@ mod tests {
     #[test]
     fn ecm_time_stays_finite_for_any_input() {
         let cap = Duration::from_secs_f64(MAX_ECM_SECS);
-        assert_eq!(ecm_time(5_000, 0.3), cap);
-        assert_eq!(ecm_time(u32::MAX, 0.3), cap);
-        assert_eq!(ecm_time(70, f64::INFINITY), cap);
-        assert_eq!(ecm_time(70, f64::NAN), Duration::ZERO);
-        assert_eq!(ecm_time(70, -1.0), Duration::ZERO);
+        assert_eq!(ecm_time(5_000, 0.3, 1.0), cap);
+        assert_eq!(ecm_time(u32::MAX, 0.3, 1.0), cap);
+        assert_eq!(ecm_time(70, f64::INFINITY, 1.0), cap);
+        assert_eq!(ecm_time(70, 0.3, f64::INFINITY), cap);
+        assert_eq!(ecm_time(70, f64::NAN, 1.0), Duration::ZERO);
+        assert_eq!(ecm_time(70, -1.0, 1.0), Duration::ZERO);
     }
 
     #[test]
     fn ecm_time_rises_with_size() {
-        let at = |d| ecm_time(d, 0.3).as_secs_f64();
+        let at = |d| ecm_time(d, 0.3, 1.0).as_secs_f64();
         assert!(at(60) < 1.0 && at(70) > 4.0 && at(80) > 40.0, "{} {} {}", at(60), at(70), at(80));
     }
 }

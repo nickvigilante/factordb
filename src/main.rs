@@ -54,6 +54,13 @@ struct Cli {
     #[arg(long, default_value_t = 0.3, value_parser = parse_fraction, global = true)]
     ecm_fraction: f64,
 
+    /// How many times slower this machine sieves than the one the time model
+    /// was fitted on (an Apple M3 Pro), which scales --ecm-secs auto. `auto`
+    /// times a test number for about a second at startup; give a number, such
+    /// as one an earlier run printed, to skip that.
+    #[arg(long, default_value = "auto", value_parser = parse_slowdown, global = true)]
+    sieve_slowdown: Slowdown,
+
     /// Factor one number in this many again with the other engine and flag any
     /// disagreement, as a check on both. 0 turns the check off, and with
     /// --engine rusqsieve also removes the need for GMP-ECM.
@@ -177,7 +184,9 @@ fn run(cli: &Cli) -> Result<()> {
 
     // Reads only the local database.
     if let Mode::Stats = cli.mode {
-        print!("{}", stats_report(&open_db()?.stats()?));
+        let rows = open_db()?.stats()?;
+        let slowdown = if rows.is_empty() { 1.0 } else { sieve_slowdown(cli.sieve_slowdown) };
+        print!("{}", stats_report(&rows, slowdown));
         return Ok(());
     }
 
@@ -194,14 +203,20 @@ fn run(cli: &Cli) -> Result<()> {
         }
     }
 
+    // Measured once, before any factoring thread competes for the core.
+    let factors_numbers = matches!(cli.mode, Mode::Once { .. } | Mode::Count { .. } | Mode::Forever | Mode::Bench { .. });
+    let ecm_time = match cli.ecm_secs {
+        EcmSecs::Fixed(secs) => hybrid::EcmTime::Fixed(Duration::from_secs_f64(secs)),
+        EcmSecs::Auto => hybrid::EcmTime::Auto {
+            fraction: cli.ecm_fraction,
+            slowdown: if factors_numbers { sieve_slowdown(cli.sieve_slowdown) } else { 1.0 },
+        },
+    };
     let new_engine = |method: Method, check_every: u64| {
         hybrid::Hybrid::new(
             method,
             cli.ecm.clone(),
-            match cli.ecm_secs {
-                EcmSecs::Fixed(secs) => hybrid::EcmTime::Fixed(Duration::from_secs_f64(secs)),
-                EcmSecs::Auto => hybrid::EcmTime::Auto { fraction: cli.ecm_fraction.max(0.0) },
-            },
+            ecm_time,
             check_every,
             Duration::from_secs(cli.timeout),
         )
@@ -291,6 +306,40 @@ fn parse_fraction(s: &str) -> std::result::Result<f64, String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum Slowdown {
+    Auto,
+    Fixed(f64),
+}
+
+fn parse_slowdown(s: &str) -> std::result::Result<Slowdown, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(Slowdown::Auto);
+    }
+    match s.parse::<f64>() {
+        Ok(x) if (0.1..=20.0).contains(&x) => Ok(Slowdown::Fixed(x)),
+        _ => Err(format!("{s:?} is neither `auto` nor a slowdown between 0.1 and 20")),
+    }
+}
+
+/// The given slowdown, or one measured now. Falls back to 1 if the
+/// measurement fails, since a wrong ECM time only costs speed.
+fn sieve_slowdown(setting: Slowdown) -> f64 {
+    match setting {
+        Slowdown::Fixed(x) => x,
+        Slowdown::Auto => match tuning::measure_slowdown() {
+            Some(x) => {
+                eprintln!("calibrated: the sieve takes {x:.2}x the reference machine's time (--sieve-slowdown {x:.2})");
+                x
+            }
+            None => {
+                eprintln!("warning: sieve calibration failed; assuming the reference speed");
+                1.0
+            }
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum EcmSecs {
     Auto,
     Fixed(f64),
@@ -309,7 +358,7 @@ fn parse_ecm_secs(s: &str) -> std::result::Result<EcmSecs, String> {
 
 /// One line per engine and number size: the share of numbers whose hardest
 /// factor fell in each size band, and the ECM target that would have been fastest.
-fn stats_report(rows: &[db::StatRow]) -> String {
+fn stats_report(rows: &[db::StatRow], slowdown: f64) -> String {
     use std::collections::BTreeMap;
     if rows.is_empty() {
         return "no results recorded yet\n".to_string();
@@ -346,7 +395,7 @@ fn stats_report(rows: &[db::StatRow]) -> String {
             format!("{:.0}%", 100.0 * n as f64 / total as f64)
         };
         let mean = classes.iter().map(|c| c.mean_secs * c.count as f64).sum::<f64>() / total as f64;
-        let best = match tuning::best_target(*digits, classes) {
+        let best = match tuning::best_target(*digits, classes, slowdown) {
             Some((0, secs)) => format!("none ({secs:.1} s)"),
             Some((target, secs)) => format!("t{target} ({secs:.1} s)"),
             None => "-".to_string(),
