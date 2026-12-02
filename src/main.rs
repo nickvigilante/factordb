@@ -111,7 +111,7 @@ fn run(cli: &Cli) -> Result<()> {
     } else {
         match token::find()? {
             Some((token, source)) => {
-                eprintln!("reporting with credit, using the token from {source}");
+                eprintln!("using the factordb token from {source}");
                 Some(token)
             }
             // A dry run reports nothing, so there is no credit to lose.
@@ -125,6 +125,17 @@ fn run(cli: &Cli) -> Result<()> {
         state,
         cli,
     };
+    // Checked up front because a report's `credited` count is 0 for most finds
+    // (see the README), so it cannot reveal a token factordb does not recognise.
+    if let Some(account) = worker.client.whoami()? {
+        if !account.found {
+            bail!("factordb did not recognise the token; fix it, or pass --anonymous");
+        }
+        eprintln!(
+            "reporting as factordb user {}",
+            account.login.as_deref().unwrap_or("(no login name returned)")
+        );
+    }
     worker.check_quota()?;
 
     match &cli.mode {
@@ -204,6 +215,7 @@ impl Worker<'_> {
                 seconds: 0.0,
                 timeout_secs: self.cli.timeout,
                 reported: false,
+                credited: 0,
             })?;
             return Ok(false);
         }
@@ -223,13 +235,7 @@ impl Worker<'_> {
         };
 
         let reported = !factors.is_empty() && !self.cli.dry_run;
-        let mut uncredited = None;
-        if reported {
-            let response = self.client.report(id, &factors)?;
-            if self.client.has_token() && response.get("credited").and_then(|c| c.as_bool()) != Some(true) {
-                uncredited = Some(response);
-            }
-        }
+        let credited = if reported { self.client.report(id, &factors)? } else { 0 };
         if outcome == Outcome::NoFactor {
             self.exhausted.insert(id);
         }
@@ -241,7 +247,13 @@ impl Worker<'_> {
                 "{} in {millis} ms: {}{}",
                 if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
                 factors.join(" "),
-                if reported { " (reported)" } else { " (not reported: --dry-run)" }
+                if !reported {
+                    " (not reported: --dry-run)".to_string()
+                } else if self.client.has_token() {
+                    format!(" (reported, {credited} credited)")
+                } else {
+                    " (reported anonymously)".to_string()
+                }
             ),
         };
         println!("{:<5} {label}: {summary}", if factors.is_empty() { "none" } else { "found" });
@@ -256,13 +268,8 @@ impl Worker<'_> {
             seconds,
             timeout_secs: self.cli.timeout,
             reported,
+            credited,
         })?;
-        if let Some(response) = uncredited {
-            bail!(
-                "factordb accepted the factors of id {id} but did not credit them \
-                 (response: {response}); check the token, or pass --anonymous"
-            );
-        }
         Ok(true)
     }
 }

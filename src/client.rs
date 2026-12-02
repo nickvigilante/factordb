@@ -82,6 +82,22 @@ struct Download {
     numbers: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct Account {
+    pub found: bool,
+    pub login: Option<String>,
+}
+
+/// factordb documents `credited` only as optional; it has been seen as an
+/// integer count, so accept a count, a boolean, or nothing.
+fn credited_count(response: &Value) -> u64 {
+    match response.get("credited") {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::Bool(b)) => u64::from(*b),
+        _ => 0,
+    }
+}
+
 pub struct Client {
     http: Http,
     state: State,
@@ -157,12 +173,23 @@ impl Client {
         serde_json::from_value(result).context("unexpected get_number response")
     }
 
-    pub fn report(&mut self, id: u64, factors: &[String]) -> Result<Value> {
+    /// The account the token belongs to, or `None` when running anonymously.
+    pub fn whoami(&mut self) -> Result<Option<Account>> {
+        let Some(token) = self.token.clone() else {
+            return Ok(None);
+        };
+        let result = self.call("whoami", json!({"session": token}))?;
+        Ok(Some(serde_json::from_value(result).context("unexpected whoami response")?))
+    }
+
+    /// Returns how many of the factors factordb credited to the account.
+    pub fn report(&mut self, id: u64, factors: &[String]) -> Result<u64> {
         let credit = self.has_token();
-        self.call(
+        let response = self.call(
             "report_factors",
             json!({"target": {"id": id}, "factors": factors, "credit": credit}),
-        )
+        )?;
+        Ok(credited_count(&response))
     }
 }
 
@@ -196,6 +223,25 @@ mod tests {
         assert_eq!(info.status, "C");
         assert_eq!(info.digits, 70);
         assert!(!info.decimal_omitted);
+    }
+
+    #[test]
+    fn credited_is_a_count_or_boolean() {
+        assert_eq!(credited_count(&json!({"credited": 0, "status": "FF"})), 0);
+        assert_eq!(credited_count(&json!({"credited": 2})), 2);
+        assert_eq!(credited_count(&json!({"credited": true})), 1);
+        assert_eq!(credited_count(&json!({"status": "FF"})), 0);
+    }
+
+    #[test]
+    fn parses_whoami() {
+        let account: Account =
+            serde_json::from_str(r#"{"found":true,"uid":7,"login":"nick","fullname":"N","perm":1}"#)
+                .unwrap();
+        assert!(account.found);
+        assert_eq!(account.login.as_deref(), Some("nick"));
+        let missing: Account = serde_json::from_str(r#"{"found":false}"#).unwrap();
+        assert!(!missing.found);
     }
 
     #[test]
