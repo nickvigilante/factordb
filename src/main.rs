@@ -170,7 +170,8 @@ enum Mode {
     },
     /// Prove this many probable primes with an ECPP program and upload the
     /// certificates. factordb proves PRPs under 300 digits itself; the ones
-    /// left are picked at random from the smallest without a certificate.
+    /// left are picked at random from the smallest without a certificate,
+    /// refetched every few numbers, so a large count runs indefinitely.
     /// With --dry-run, certificates are kept in the state directory instead.
     Certify {
         count: u64,
