@@ -6,6 +6,7 @@
 //! The certificates are uploaded in Primo's text format, which factordb's
 //! verifier reads whichever program wrote it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +16,7 @@ use anyhow::{bail, Context, Result};
 use num_bigint::BigUint;
 use wait_timeout::ChildExt;
 
-use crate::client::Client;
+use crate::client::{Client, UncertifiedPrp};
 
 /// The program that writes certificates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -111,7 +112,10 @@ pub fn work_dir(base: &Path, id: u64) -> PathBuf {
 
 /// For a log line: how long an attempt took.
 pub fn elapsed(start: Instant) -> String {
-    let secs = start.elapsed().as_secs_f64();
+    elapsed_secs(start.elapsed().as_secs_f64())
+}
+
+fn elapsed_secs(secs: f64) -> String {
     if secs < 120.0 { format!("{secs:.1} s") } else { format!("{:.1} min", secs / 60.0) }
 }
 
@@ -128,64 +132,110 @@ pub struct Settings {
 }
 
 /// Every client asking for the smallest uncertified PRPs gets the same list,
-/// so this many times `count` are fetched and picked from at random, making
-/// it less likely to duplicate someone else's work.
-const POOL_FACTOR: u64 = 10;
+/// so up to this many are fetched and a few picked from them at random: the
+/// larger the pool, the less often several workers (or several replicas of
+/// this one) prove the same number. 500 PRPs of 1500 digits are about 650 kB.
+const MAX_POOL: u64 = 500;
+
+/// Numbers taken from one pool before fetching a fresh one. Proving takes
+/// minutes to hours each, and meanwhile others certify numbers in the pool, so
+/// a long run refetches rather than working through a stale list.
+const TAKE_PER_POOL: usize = 5;
+
+/// The numbers to try next: those in `pool` not yet tried, shuffled, at most
+/// `take` of them.
+fn pick(mut pool: Vec<UncertifiedPrp>, tried: &HashSet<u64>, take: usize) -> Vec<UncertifiedPrp> {
+    pool.retain(|c| !tried.contains(&c.fid));
+    shuffle(&mut pool);
+    pool.truncate(take);
+    pool
+}
+
+#[derive(Default)]
+struct Tally {
+    uploaded: u64,
+    failed: u64,
+    skipped: u64,
+}
 
 pub fn run(client: &mut Client, settings: &Settings) -> Result<()> {
-    let pool = (settings.count.saturating_mul(POOL_FACTOR)).clamp(20, 32_000) as u32;
-    let mut candidates = client.uncertified_prps(settings.min_digits, pool)?;
-    if candidates.is_empty() {
-        eprintln!("no uncertified PRPs from {} digits up", settings.min_digits);
-        return Ok(());
-    }
-    shuffle(&mut candidates);
     eprintln!(
-        "{} uncertified PRPs from {} digits up; certifying {} at random with {:?}",
-        candidates.len(),
-        candidates.iter().map(|c| c.digits).min().unwrap_or(0),
-        settings.count.min(candidates.len() as u64),
-        settings.generator
+        "certifying up to {} PRPs from {} digits up with {:?}, at most {} each",
+        settings.count,
+        settings.min_digits,
+        settings.generator,
+        elapsed_secs(settings.timeout.as_secs_f64())
     );
-
-    let (mut uploaded, mut failed) = (0, 0);
-    for candidate in candidates.into_iter().take(settings.count as usize) {
-        let label = format!("id {} ({} digits)", candidate.fid, candidate.digits);
-        let n = BigUint::parse_bytes(candidate.hex.as_bytes(), 16)
-            .with_context(|| format!("{label}: unreadable value"))?;
-        let dir = work_dir(&settings.work_dir, candidate.fid);
-        let start = Instant::now();
-        match certify(settings.generator, &settings.program, &n, &dir, settings.timeout)? {
-            Outcome::Certificate(text) => {
-                if settings.dry_run {
-                    println!("certified {label} in {} (not uploaded: --dry-run; kept in {})", elapsed(start), dir.display());
-                    continue;
-                }
-                // Someone else may have certified it while this one ran.
-                let status = client.status(candidate.fid)?;
-                if status != "PRP" {
-                    println!("certified {label} in {}, but it is now {status}; not uploaded", elapsed(start));
-                } else {
-                    client.ensure_quota(settings.max_quota)?;
-                    client.upload_certificate(&text)?;
-                    uploaded += 1;
-                    println!("certified {label} in {} and uploaded ({} kB)", elapsed(start), text.len() / 1000);
-                }
-                let _ = fs::remove_dir_all(&dir);
+    let mut tried = HashSet::new();
+    let mut tally = Tally::default();
+    while (tried.len() as u64) < settings.count {
+        let remaining = settings.count - tried.len() as u64;
+        let pool_size = remaining.saturating_mul(10).clamp(20, MAX_POOL) as u32;
+        let pool = client.uncertified_prps(settings.min_digits, pool_size)?;
+        let fetched = pool.len();
+        let batch = pick(pool, &tried, TAKE_PER_POOL.min(remaining as usize));
+        if batch.is_empty() {
+            match fetched {
+                0 => eprintln!("no uncertified PRPs from {} digits up", settings.min_digits),
+                n => eprintln!("all {n} uncertified PRPs from {} digits up were tried in this run", settings.min_digits),
             }
-            Outcome::TimedOut => {
-                failed += 1;
-                println!("gave up on {label} after {}", elapsed(start));
-                let _ = fs::remove_dir_all(&dir);
-            }
-            Outcome::Failed(reason) => {
-                failed += 1;
-                println!("could not certify {label}: {reason} (log kept in {})", dir.display());
-            }
+            break;
+        }
+        for candidate in batch {
+            tried.insert(candidate.fid);
+            attempt(client, settings, &candidate, &mut tally)?;
         }
     }
-    let plural = if uploaded == 1 { "" } else { "s" };
-    eprintln!("uploaded {uploaded} certificate{plural}, {failed} not certified");
+    let plural = if tally.uploaded == 1 { "" } else { "s" };
+    eprintln!(
+        "uploaded {} certificate{plural}, {} not certified, {} skipped as already proven",
+        tally.uploaded, tally.failed, tally.skipped
+    );
+    Ok(())
+}
+
+fn attempt(client: &mut Client, settings: &Settings, candidate: &UncertifiedPrp, tally: &mut Tally) -> Result<()> {
+    let label = format!("id {} ({} digits)", candidate.fid, candidate.digits);
+    // The pool may be an hour old by now: skip numbers proven since, before
+    // spending the proof on them rather than after.
+    let status = client.status(candidate.fid)?;
+    if status != "PRP" {
+        tally.skipped += 1;
+        println!("skipped {label}: it is now {status}");
+        return Ok(());
+    }
+    let n = BigUint::parse_bytes(candidate.hex.as_bytes(), 16).with_context(|| format!("{label}: unreadable value"))?;
+    let dir = work_dir(&settings.work_dir, candidate.fid);
+    let start = Instant::now();
+    match certify(settings.generator, &settings.program, &n, &dir, settings.timeout)? {
+        Outcome::Certificate(text) => {
+            if settings.dry_run {
+                println!("certified {label} in {} (not uploaded: --dry-run; kept in {})", elapsed(start), dir.display());
+                return Ok(());
+            }
+            // Someone else may have certified it while this one ran.
+            let status = client.status(candidate.fid)?;
+            if status != "PRP" {
+                tally.skipped += 1;
+                println!("certified {label} in {}, but it is now {status}; not uploaded", elapsed(start));
+            } else {
+                client.ensure_quota(settings.max_quota)?;
+                client.upload_certificate(&text)?;
+                tally.uploaded += 1;
+                println!("certified {label} in {} and uploaded ({} kB)", elapsed(start), text.len() / 1000);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Outcome::TimedOut => {
+            tally.failed += 1;
+            println!("gave up on {label} after {}", elapsed(start));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Outcome::Failed(reason) => {
+            tally.failed += 1;
+            println!("could not certify {label}: {reason} (log kept in {})", dir.display());
+        }
+    }
     Ok(())
 }
 
@@ -228,6 +278,18 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, (0..100).collect::<Vec<_>>());
         assert_ne!(items, sorted, "100 items shuffled into their original order");
+    }
+
+    #[test]
+    fn pick_skips_tried_numbers_and_takes_at_most_the_limit() {
+        let prp = |fid| UncertifiedPrp { fid, digits: 1500, hex: String::new() };
+        let tried: HashSet<u64> = [1, 2, 3].into();
+        let picked = pick((1..=10).map(prp).collect(), &tried, 5);
+        assert_eq!(picked.len(), 5);
+        assert!(picked.iter().all(|c| c.fid > 3));
+        // Fewer untried than the limit: all of them; none untried: nothing.
+        assert_eq!(pick((1..=4).map(prp).collect(), &tried, 5).len(), 1);
+        assert!(pick((1..=3).map(prp).collect(), &tried, 5).is_empty());
     }
 
     #[test]

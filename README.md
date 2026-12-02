@@ -128,12 +128,16 @@ PRPs that none of those tests can settle stay PRPs until someone uploads a prima
 ./target/release/factordb certify 1 --dry-run
 ```
 
-It asks factordb for the smallest uncertified PRPs from `--min-digits` up and works through them in random order, so several workers rarely pick the same number.
+It asks factordb for up to 500 of the smallest uncertified PRPs from `--min-digits` up, proves 5 picked at random, then fetches a fresh list, so several workers rarely pick the same number and a long run never works from a stale list.
+A large count, such as `certify 1000000`, keeps one running indefinitely; it skips numbers it already tried in the run, and numbers proven elsewhere since the list was fetched.
 Each is proved with `ecpp` from [CM](https://www.multiprecision.org/cm/), which checks its own certificate before the worker uploads the Primo-format copy; the worker also confirms the certificate names the right number and that the number is still a PRP.
 factordb stores and verifies CM's certificates like Primo's: a 1500-digit PRP took 5.4 minutes to prove on an M3 Pro and showed as proven straight after the upload.
 The default of 1500 digits is above the range others are working, where a 1369-digit PRP was certified elsewhere while the worker was still proving it.
 `ecpp` needs about 1 GB of memory, and the [Dockerfile](Dockerfile) builds it in; elsewhere, build CM from its signed release and pass its path with `--program` if it is not on `PATH`.
 `--generator` picks the program, and CM is the only one so far.
+
+Each `ecpp` uses one core and only a handful of API calls per number, so certificates scale with machines in a way factoring does not: every worker shares the account's request limits, but `certify` barely touches them.
+The published image is multi-arch (amd64 and arm64), so spare arm64 boards such as Raspberry Pis with at least 4 GB of memory can run it, one replica per spare core with a 2 GiB memory limit each.
 
 ## How it works
 
