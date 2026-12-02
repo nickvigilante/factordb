@@ -1,0 +1,56 @@
+name: test
+
+# Lints and tests the crate on every PR and on main. No path filter: the
+# "all checks pass" gate waits on this, and a PR that skips it would look
+# tested when it was not. Tests build in release mode, as locally, because
+# the quadratic-sieve tests are slow without optimisation.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: clippy and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # gmp-ecm is the external program the hybrid engine runs.
+      - name: Install GMP-ECM
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends gmp-ecm
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --release -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --release
