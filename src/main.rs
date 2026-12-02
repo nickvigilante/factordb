@@ -1,14 +1,17 @@
 mod arith;
 mod client;
 mod ecm;
+mod hybrid;
 mod pipeline;
 mod primality;
+mod siqs;
 mod state;
 mod token;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -18,14 +21,27 @@ use pipeline::{Engine, Pipeline, Settings, Source};
 use state::{now, State};
 
 #[derive(Parser)]
-#[command(version, about = "Factor composites from factordb.com with GMP-ECM and report the factors found")]
+#[command(
+    version,
+    about = "Factor composites from factordb.com with GMP-ECM and a quadratic sieve, and report the factors found"
+)]
 struct Cli {
     #[command(subcommand)]
     mode: Mode,
 
-    /// Seconds of ECM per number before moving on.
+    /// Seconds per number, ECM and sieve together, before moving on.
     #[arg(long, default_value_t = 60, global = true)]
     timeout: u64,
+
+    /// Seconds of GMP-ECM per number before the sieve takes over. ECM finds the
+    /// common small factors quickly; the sieve finishes balanced numbers.
+    #[arg(long, default_value_t = 5.0, global = true)]
+    ecm_secs: f64,
+
+    /// Factor one number in this many again with rusqsieve alone and flag any
+    /// disagreement, as a check on both methods. 0 turns the check off.
+    #[arg(long, default_value_t = 20, global = true)]
+    cross_check: u64,
 
     /// Numbers to factor at the same time, each on its own thread. Only one thread
     /// talks to factordb, so more threads do not mean more requests at once.
@@ -173,9 +189,15 @@ fn run(cli: &Cli) -> Result<()> {
         batch: cli.batch,
         max_quota: cli.max_quota,
         dry_run: cli.dry_run,
+        engine_name: hybrid::NAME,
     };
-    let ecm_path = cli.ecm.clone();
-    let engine: Engine = Arc::new(move |n, deadline| ecm::factor(&ecm_path, n, deadline));
+    let hybrid = hybrid::Hybrid::new(
+        cli.ecm.clone(),
+        Duration::from_secs_f64(cli.ecm_secs.max(0.0)),
+        cli.cross_check,
+        Duration::from_secs(cli.timeout),
+    );
+    let engine: Engine = Arc::new(move |n, deadline| hybrid.factor(n, deadline));
     Pipeline::new(client, state, settings)?.run(source, engine)
 }
 
