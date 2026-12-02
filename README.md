@@ -29,6 +29,7 @@ cargo build --release
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--timeout` | `60` | Seconds of ECM per number before moving on. |
+| `--threads` | `1` | Numbers to factor at the same time, each on its own thread. Requests still go one at a time (see [How it works](#how-it-works)). |
 | `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that ECM has not already tried. |
 | `--batch` | `20` | Composites downloaded per request. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
@@ -60,10 +61,14 @@ PRPs that none of those tests can settle need an external primality certificate,
 
 ## How it works
 
-1. It downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
-2. Before working on a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, or on which ECM already ran at least as long without success.
-3. It runs ECM with rising bounds (B1 from 2,000 up to 43,000,000, following the GMP-ECM README) until it finds a factor or the timeout runs out, then repeats on each factor that is not a probable prime.
-4. It checks that every factor divides the number before sending them all with `report_factors`; factordb verifies them again.
+One thread talks to factordb and `--threads` others factor.
+factordb limits requests per address, so only the API thread holds the connection: requests never overlap, however many numbers are being factored, and an HTTP 429 stops the run in one place.
+The factoring threads wait on a small queue, holding at most one waiting number per thread, and hand their results back to the API thread, which reports them between its other requests.
+
+1. The API thread downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
+2. Before queueing a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, is already being factored, or on which ECM already ran at least as long without success.
+3. A factoring thread removes primes below 10,000 by trial division, then runs ECM with rising bounds (B1 from 2,000 up to 43,000,000, following the GMP-ECM README) until it finds a factor or the timeout runs out, and repeats on each factor that is not a probable prime.
+4. Every factor is checked to divide the number before the API thread sends them all with `report_factors`; factordb verifies them again.
 
 ## Being polite to factordb
 
