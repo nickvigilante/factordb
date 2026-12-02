@@ -17,10 +17,16 @@ use num_bigint::BigUint;
 
 use crate::client::Client;
 use crate::ecm::Factorization;
-use crate::state::{now, Outcome, Record, State};
+use crate::state::{now, CrossCheck, Outcome, Record, State, Verdict};
 
 /// Factors a number as far as it can before the deadline.
-pub type Engine = Arc<dyn Fn(&BigUint, Instant) -> Result<Factorization> + Send + Sync>;
+pub type Engine = Arc<dyn Fn(&BigUint, Instant) -> Result<Found> + Send + Sync>;
+
+/// What an engine found, and its cross-check if this number was sampled.
+pub struct Found {
+    pub factorization: Factorization,
+    pub check: Option<CrossCheck>,
+}
 
 /// How long the API thread waits on a result while the queue is full, before
 /// checking again whether there is room.
@@ -34,6 +40,9 @@ pub struct Settings {
     pub batch: u32,
     pub max_quota: f64,
     pub dry_run: bool,
+    /// Recorded with each result, so a number one engine gave up on is still
+    /// tried by another.
+    pub engine_name: &'static str,
 }
 
 pub enum Source {
@@ -51,7 +60,7 @@ struct Job {
 
 struct Done {
     job: Job,
-    result: Result<Factorization>,
+    result: Result<Found>,
     seconds: f64,
 }
 
@@ -65,7 +74,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(client: Client, state: State, settings: Settings) -> Result<Self> {
-        let exhausted = state.exhausted(settings.timeout_secs)?;
+        let exhausted = state.exhausted(settings.timeout_secs, settings.engine_name)?;
         Ok(Self { client, state, settings, exhausted, in_flight: HashSet::new() })
     }
 
@@ -225,6 +234,8 @@ impl Pipeline {
                 timeout_secs: self.settings.timeout_secs,
                 reported: false,
                 credited: 0,
+                engine: Some(self.settings.engine_name.to_string()),
+                cross_check: None,
             })?;
             return Ok(None);
         }
@@ -236,7 +247,10 @@ impl Pipeline {
     fn finish(&mut self, done: Done) -> Result<()> {
         let Done { job, result, seconds } = done;
         self.in_flight.remove(&job.id);
-        let result = result.with_context(|| format!("factoring id {} failed", job.id))?;
+        let Found { factorization: result, check } =
+            result.with_context(|| format!("factoring id {} failed", job.id))?;
+        // The thread's time includes the cross-check, which has its own entry.
+        let seconds = seconds - check.as_ref().map_or(0.0, |c| c.seconds);
 
         let factors: Vec<String> = result.reportable(&job.n).iter().map(ToString::to_string).collect();
         let outcome = if factors.is_empty() {
@@ -247,7 +261,26 @@ impl Pipeline {
             Outcome::PartlyFactored
         };
 
-        let reported = !factors.is_empty() && !self.settings.dry_run;
+        let disagreed = check.as_ref().is_some_and(|c| c.verdict == Verdict::Disagreed);
+        if let Some(check) = &check {
+            let millis = (check.seconds * 1000.0).round() as u64;
+            let line = format!(
+                "{} {}: rusqsieve alone gave {} in {millis} ms",
+                match check.verdict {
+                    Verdict::Agreed => "check agreed",
+                    Verdict::Inconclusive => "check inconclusive",
+                    Verdict::Disagreed => "FLAG  cross-check disagreed, not reporting",
+                },
+                label(&job.term, job.digits, job.id),
+                check.factors.join(" "),
+            );
+            if disagreed {
+                eprintln!("{line}");
+            }
+            println!("{line}");
+        }
+
+        let reported = !factors.is_empty() && !self.settings.dry_run && !disagreed;
         let credited = if reported { self.client.report(job.id, &factors)? } else { 0 };
         if outcome == Outcome::NoFactor {
             self.exhausted.insert(job.id);
@@ -260,7 +293,9 @@ impl Pipeline {
                 "{} in {millis} ms: {}{}",
                 if outcome == Outcome::FullyFactored { "fully factored" } else { "partly factored" },
                 factors.join(" "),
-                if !reported {
+                if disagreed {
+                    " (not reported: flagged)".to_string()
+                } else if !reported {
                     " (not reported: --dry-run)".to_string()
                 } else if self.client.has_token() {
                     format!(" (reported, {credited} credited)")
@@ -286,6 +321,8 @@ impl Pipeline {
             timeout_secs: self.settings.timeout_secs,
             reported,
             credited,
+            engine: Some(self.settings.engine_name.to_string()),
+            cross_check: check,
         })
     }
 }

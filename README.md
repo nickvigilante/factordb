@@ -1,6 +1,6 @@
 # factordb
 
-A small worker that takes composite numbers from [factordb.com](https://factordb.com), factors them locally with [GMP-ECM](https://gitlab.inria.fr/zimmerma/ecm), and reports the factors it finds.
+A small worker that takes composite numbers from [factordb.com](https://factordb.com), factors them locally with [GMP-ECM](https://gitlab.inria.fr/zimmerma/ecm) and the [rusqsieve](https://crates.io/crates/rusqsieve) quadratic sieve, and reports the factors it finds.
 It can also ask factordb to prove probable primes and to test untested numbers.
 
 ## Requirements
@@ -19,7 +19,7 @@ cargo build --release
 # One specific number, as decimal or as an expression factordb understands.
 ./target/release/factordb once 1685893296508404504278958026900035216204249557900904371785789603253067
 
-# Random 70-digit composites, 60 seconds of ECM each, until stopped.
+# Random 70-digit composites, up to 60 seconds each, until stopped.
 ./target/release/factordb forever
 
 # Clear every composite from 20 to 59 digits, smallest first, then stop.
@@ -28,9 +28,11 @@ cargo build --release
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--timeout` | `60` | Seconds of ECM per number before moving on. |
+| `--timeout` | `60` | Seconds per number, ECM and sieve together, before moving on. |
+| `--ecm-secs` | `5` | Seconds of GMP-ECM per number before the sieve takes over. |
+| `--cross-check` | `20` | Factor one number in this many again with rusqsieve alone, and flag any disagreement instead of reporting. `0` turns it off. |
 | `--threads` | `1` | Numbers to factor at the same time, each on its own thread. Requests still go one at a time (see [How it works](#how-it-works)). |
-| `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that ECM has not already tried. |
+| `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that has not already been tried. |
 | `--batch` | `20` | Composites downloaded per request. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
 | `--ecm` | `ecm` | Path to the GMP-ECM binary. |
@@ -67,8 +69,14 @@ The factoring threads wait on a small queue, holding at most one waiting number 
 
 1. The API thread downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
 2. Before queueing a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, is already being factored, or on which ECM already ran at least as long without success.
-3. A factoring thread removes primes below 10,000 by trial division, then runs ECM with rising bounds (B1 from 2,000 up to 43,000,000, following the GMP-ECM README) until it finds a factor or the timeout runs out, and repeats on each factor that is not a probable prime.
-4. Every factor is checked to divide the number before the API thread sends them all with `report_factors`; factordb verifies them again.
+3. A factoring thread removes primes below 10,000 by trial division, then runs GMP-ECM with rising bounds (B1 from 2,000 upward, following the GMP-ECM README) for up to `--ecm-secs`, repeating on each factor that is not a probable prime.
+   Most composites have a factor small enough for ECM to find in well under a second.
+4. Whatever is still composite goes to rusqsieve's quadratic sieve, whose time depends on the size of the number rather than of its factors, so it finishes the balanced numbers ECM would spend minutes on: a 70-digit product of two 35-digit primes takes about 15 seconds.
+   The sieve accepts up to 400 bits, about 120 digits.
+5. Every `--cross-check`-th number is factored again by rusqsieve alone, with its own ECM, independent of GMP-ECM.
+   Both results are checked to multiply back to the number, and prime factorizations are unique, so two complete results can only differ if one method has a bug: such a number is printed as `FLAG`, logged, and not reported.
+   If the main result stopped short and the check finished, the check's result is used.
+6. Every factor is checked to divide the number before the API thread sends them all with `report_factors`; factordb verifies them again.
 
 ## Being polite to factordb
 

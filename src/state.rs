@@ -48,6 +48,32 @@ pub struct Record {
     pub reported: bool,
     #[serde(default)]
     pub credited: u64,
+    /// Which factoring method produced this record. Absent in records written
+    /// before the sieve was added, which came from GMP-ECM alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_check: Option<CrossCheck>,
+}
+
+/// A second, independent factorization of a sampled number.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrossCheck {
+    pub verdict: Verdict,
+    pub seconds: f64,
+    pub factors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Both factored the number completely, into the same primes.
+    Agreed,
+    /// Both factored it completely into different primes, or one result does
+    /// not multiply back to the number: one of the methods has a bug.
+    Disagreed,
+    /// At least one stopped before factoring the number completely.
+    Inconclusive,
 }
 
 pub fn now() -> u64 {
@@ -114,7 +140,9 @@ impl State {
 
     /// Ids of numbers on which ECM already ran at least `timeout_secs` and
     /// found nothing: rerunning the same effort is unlikely to do better.
-    pub fn exhausted(&self, timeout_secs: u64) -> Result<HashSet<u64>> {
+    /// Numbers `engine` already gave up on with at least this timeout. Another
+    /// engine's failures do not count: the sieve can finish what ECM could not.
+    pub fn exhausted(&self, timeout_secs: u64, engine: &str) -> Result<HashSet<u64>> {
         let file = match fs::File::open(self.dir.join(RESULTS_FILE)) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
@@ -125,7 +153,10 @@ impl State {
             let Ok(record) = serde_json::from_str::<Record>(&line?) else {
                 continue;
             };
-            if record.outcome == Outcome::NoFactor && record.timeout_secs >= timeout_secs {
+            if record.outcome == Outcome::NoFactor
+                && record.timeout_secs >= timeout_secs
+                && record.engine.as_deref() == Some(engine)
+            {
                 ids.extend(record.id);
             }
         }
@@ -167,6 +198,8 @@ mod tests {
             timeout_secs,
             reported: false,
             credited: 0,
+            engine: Some("hybrid".into()),
+            cross_check: None,
         }
     }
 
@@ -176,7 +209,9 @@ mod tests {
         state.log(&record(1, Outcome::NoFactor, 60)).unwrap();
         state.log(&record(2, Outcome::FullyFactored, 60)).unwrap();
         state.log(&record(3, Outcome::NoFactor, 10)).unwrap();
-        assert_eq!(state.exhausted(60).unwrap(), HashSet::from([1]));
-        assert_eq!(state.exhausted(10).unwrap(), HashSet::from([1, 3]));
+        state.log(&Record { engine: None, ..record(4, Outcome::NoFactor, 60) }).unwrap();
+        assert_eq!(state.exhausted(60, "hybrid").unwrap(), HashSet::from([1]));
+        assert_eq!(state.exhausted(10, "hybrid").unwrap(), HashSet::from([1, 3]));
+        assert!(state.exhausted(10, "other").unwrap().is_empty());
     }
 }
