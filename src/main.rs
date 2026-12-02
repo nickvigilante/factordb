@@ -27,9 +27,10 @@ struct Cli {
     #[arg(long, default_value_t = 60, global = true)]
     timeout: u64,
 
-    /// Digit count of the composites to request from factordb.
-    #[arg(long, default_value_t = 70, global = true)]
-    digits: u32,
+    /// Digit count of the composites to request, or a range such as 20-59. A range is
+    /// worked from its low end up, moving on once a size has nothing left to do.
+    #[arg(long, default_value = "70", global = true)]
+    digits: DigitRange,
 
     /// Composites to download per request.
     #[arg(long, default_value_t = 20, global = true)]
@@ -181,20 +182,31 @@ impl Worker<'_> {
     }
 
     fn run_random(&mut self, limit: Option<u64>) -> Result<()> {
+        let DigitRange { min, max } = self.cli.digits;
+        let mut digits = min;
         let mut done = 0;
         loop {
             self.check_quota()?;
-            let batch = self.client.random_composites(self.cli.digits, self.cli.batch)?;
-            if batch.is_empty() {
-                bail!("factordb returned no {}-digit composites", self.cli.digits);
-            }
-            for number in batch {
+            let batch = self.client.random_composites(digits, self.cli.batch)?;
+            let mut worked = false;
+            for number in &batch {
                 if limit.is_some_and(|limit| done >= limit) {
                     return Ok(());
                 }
-                if self.work(&number, true)? {
+                if self.work(number, true)? {
                     done += 1;
+                    worked = true;
                 }
+            }
+            // A random download keeps returning numbers ECM already gave up on,
+            // so a batch with nothing left to try means this size is finished.
+            if !worked {
+                if digits >= max {
+                    println!("no composites of {} digits left to work on", self.cli.digits);
+                    return Ok(());
+                }
+                digits += 1;
+                println!("moving on to {digits}-digit composites");
             }
         }
     }
@@ -285,10 +297,66 @@ impl Worker<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DigitRange {
+    min: u32,
+    max: u32,
+}
+
+impl std::str::FromStr for DigitRange {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let parse = |part: &str| {
+            part.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("{part:?} is not a digit count"))
+        };
+        let (min, max) = match s.split_once('-') {
+            Some((low, high)) => (parse(low)?, parse(high)?),
+            None => {
+                let n = parse(s)?;
+                (n, n)
+            }
+        };
+        if min == 0 || min > max {
+            return Err(format!("{s:?} is not a valid range; use a count like 70 or a range like 20-59"));
+        }
+        Ok(Self { min, max })
+    }
+}
+
+impl std::fmt::Display for DigitRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.min == self.max {
+            write!(f, "{}", self.min)
+        } else {
+            write!(f, "{}-{}", self.min, self.max)
+        }
+    }
+}
+
 fn abbreviate(term: &str) -> String {
     if term.len() <= 20 {
         term.to_string()
     } else {
         format!("{}...{}", &term[..8], &term[term.len() - 8..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_digit_ranges() {
+        assert_eq!("70".parse(), Ok(DigitRange { min: 70, max: 70 }));
+        assert_eq!("20-59".parse(), Ok(DigitRange { min: 20, max: 59 }));
+        assert_eq!(" 20 - 59 ".trim().parse(), Ok(DigitRange { min: 20, max: 59 }));
+        assert!("59-20".parse::<DigitRange>().is_err());
+        assert!("0".parse::<DigitRange>().is_err());
+        assert!("abc".parse::<DigitRange>().is_err());
+        assert_eq!(DigitRange { min: 20, max: 59 }.to_string(), "20-59");
+        assert_eq!(DigitRange { min: 70, max: 70 }.to_string(), "70");
     }
 }
