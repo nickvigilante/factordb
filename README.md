@@ -35,8 +35,9 @@ cargo build --release
 | `--ecm-secs` | `5` | Seconds of GMP-ECM per number before the sieve takes over, with the `hybrid` engine. |
 | `--cross-check` | `20` | Factor one number in this many again with the other engine, and flag any disagreement instead of reporting. `0` turns it off. |
 | `--threads` | `1` | Numbers to factor at the same time, each on its own thread. Requests still go one at a time (see [How it works](#how-it-works)). |
-| `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a batch has nothing left that has not already been tried. |
-| `--batch` | `20` | Composites downloaded per request. |
+| `--digits` | `70` | Digit count of the composites requested from factordb, or a range such as `20-59`, worked from the low end up. A size counts as done once a chunk has nothing left that has not already been tried. |
+| `--batch` | `200` | Composites listed per request, with their ids and values, and queued; the next chunk is fetched when under a quarter is left. At most 1000. |
+| `--report-batch` | `1` | Reports sent per request, as one JSON-RPC batch. Waiting reports also go out every 5 seconds. Opt-in, since factordb does not say whether each call in a batch counts against its rate limit; `5` was tested without a 429. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
 | `--ecm` | `ecm` | Path to the GMP-ECM binary. |
 | `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results database live (`$XDG_STATE_HOME/factordb` if set). |
@@ -149,8 +150,12 @@ One thread talks to factordb and `--threads` others factor.
 factordb limits requests per address, so only the API thread holds the connection: requests never overlap, however many numbers are being factored, and an HTTP 429 stops the run in one place.
 The factoring threads wait on a small queue, holding at most one waiting number per thread, and hand their results back to the API thread, which reports them between its other requests.
 
-1. The API thread downloads a batch of random composites with factordb's `download` RPC, so it neither walks the listing pages nor collides with other workers.
-2. Before queueing a number, it rechecks its status with `get_number` and skips anything that is no longer `C`, is already being factored by any worker sharing the database, or on which the same engine already ran at least as long without success.
+1. The API thread lists a chunk of `--batch` status-`C` composites of one size with factordb's `list_by_type` RPC, which returns each number's id and value, so a number needs no request of its own before it is factored.
+   The chunk starts at a random offset within that size's pool, sized by one `digit_distribution` call every 10 minutes, so workers rarely list the same numbers.
+2. It claims each number in the results database and queues it, skipping any whose value is not plain decimal, that another worker sharing the database has claimed, or on which the same engine already ran at least as long without success.
+   A claim is renewed when the number leaves the queue, since cleanup takes old claims for a dead worker's; if it lapsed and another worker took the number meanwhile, it is skipped.
+   Numbers that waited more than 10 minutes are rechecked with one batched `get_number` request and dropped if they are no longer `C`; younger ones rely on the report's answer.
+   The next chunk is listed when under a quarter of one is left, so the factoring threads never wait for it.
 3. A factoring thread removes primes below 10,000 by trial division, then runs GMP-ECM with rising bounds (B1 from 2,000 upward, following the GMP-ECM README) for up to `--ecm-secs`, repeating on each factor that is not a probable prime.
    Most composites have a factor small enough for ECM to find in well under a second.
 4. Whatever is still composite goes to rusqsieve's quadratic sieve, whose time depends on the size of the number rather than of its factors, so it finishes the balanced numbers ECM would spend minutes on: a 70-digit product of two 35-digit primes takes about 15 seconds.
@@ -159,13 +164,17 @@ The factoring threads wait on a small queue, holding at most one waiting number 
    Both results are checked to multiply back to the number, and prime factorizations are unique, so two complete results can only differ if one method has a bug: such a number is printed as `FLAG`, kept as `flagged`, and not reported.
    If the main result stopped short and the check finished, the check's result is used.
 6. Every factor is checked to divide the number before the API thread sends them all with `report_factors`; factordb verifies them again.
+   With `--report-batch` above 1, several numbers' reports go in one request as a JSON-RPC batch; a report factordb rejects is kept as `factored` for `resubmit`, and the run goes on.
+
+At 20 digits a number takes about 1.04 requests with one report per request (against 2.3 when each number was looked up on its own), and about 0.33 with five, measured with the usage summary the worker logs every 10 minutes.
+Each report still costs factordb about 130-190 ms of processing time, so at about 150 reports a minute the 800 s processing-time budget, not the request rate, becomes the limit.
 
 ## Being polite to factordb
 
 factordb is a free service, and its [limits page](https://factordb.com/limits.php) asks scripts to stay at a few requests per second, at most three at once, and to back off on HTTP 429.
 
 - Requests are sequential and at least 0.5 s apart; in practice ECM time spaces them far more widely.
-- Every run calls `quota_status` first and before each batch, and stops once any 30-minute budget reaches `--max-quota`.
+- Every run calls `quota_status` first, before each chunk and every 15 seconds while factoring (the call itself is exempt from the quota), and stops once any 30-minute budget reaches `--max-quota`, sending any reports still waiting first.
   `certify` instead waits for the budgets to reset, before each number and again before uploading its certificate, so a proof is never thrown away.
 - An HTTP 429 writes `lockout.json` to the state directory and exits with status 2. Later runs refuse to start for an hour, the length of factordb's own block, unless given `--force`.
 - `forever` and `certify` retry a request that timed out, lost its connection or got a server error, waiting 1 minute, then 2, 4 and 8, then every 15 minutes until it succeeds.

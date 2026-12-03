@@ -7,6 +7,7 @@ mod ecm;
 mod hybrid;
 mod pipeline;
 mod primality;
+mod queue;
 mod resubmit;
 mod siqs;
 mod state;
@@ -85,9 +86,18 @@ struct Cli {
     #[arg(long, default_value = "70", global = true)]
     digits: DigitRange,
 
-    /// Composites to download per request.
-    #[arg(long, default_value_t = 20, global = true)]
+    /// Composites to list per request. Each comes with its id and value, so
+    /// one request queues a whole chunk; the next is fetched when under a
+    /// quarter is left. A chunk of 200 is about 20 kB.
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=1000), global = true)]
     batch: u32,
+
+    /// Reports to send per request, as one JSON-RPC batch; 1 sends each on its
+    /// own. Waiting reports also go out every 5 seconds. factordb does not say
+    /// whether each call in a batch counts against its rate limit, so batching
+    /// is opt-in; 5 was tested without a 429.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100), global = true)]
+    report_batch: u32,
 
     /// Stop when any factordb budget is at least this fraction used.
     #[arg(long, default_value_t = 0.8, global = true)]
@@ -380,6 +390,7 @@ fn run(cli: &Cli) -> Result<()> {
         digits_min: cli.digits.min,
         digits_max: cli.digits.max,
         batch: cli.batch,
+        report_batch: cli.report_batch as usize,
         max_quota: cli.max_quota,
         dry_run: cli.dry_run,
         engine_name: cli.engine.name(),

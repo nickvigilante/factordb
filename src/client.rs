@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -195,6 +196,40 @@ pub struct Listed {
     pub digits: u64,
     #[serde(default)]
     pub term: String,
+    /// For a C number up to at least 100 digits, its full decimal value;
+    /// `term` is empty for those.
+    #[serde(default)]
+    pub preview: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListPage {
+    rows: Vec<Listed>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DigitCount {
+    /// The digit length.
+    a: u32,
+    /// Numbers of status C at that length. Signed because factordb has been
+    /// seen to return small negative counts, presumably from counters that
+    /// drifted; those count as none.
+    #[serde(default)]
+    c: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DigitRows {
+    rows: Vec<DigitCount>,
+}
+
+/// What factordb said about one report in a batch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reported {
+    pub credited: u64,
+    /// The number's status afterwards: FF when it is now fully factored,
+    /// whether by this report or by someone else's earlier one.
+    pub status: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +239,15 @@ pub struct PrpTestInfo {
     pub est_ms: u64,
     pub check_remaining_ms: u64,
     pub queued: bool,
+}
+
+/// The result of one JSON-RPC response object. Errors arrive with HTTP 200,
+/// so the status code alone says nothing.
+fn rpc_result(method: &str, response: &Value) -> Result<Value> {
+    if let Some(error) = response.get("error") {
+        bail!("factordb rejected {method}: {error}");
+    }
+    response.get("result").cloned().with_context(|| format!("{method} response has no result"))
 }
 
 /// factordb documents `credited` only as optional; it has been seen as an
@@ -339,9 +383,46 @@ impl Client {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let body = self.send(method, &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))?;
+        rpc_result(method, &body)
+    }
+
+    /// Sends several calls of one method in a single request, as a JSON-RPC
+    /// batch, and returns each call's result in order. One call failing does
+    /// not fail the others. The request counts once against the spacing, and
+    /// its resource header covers the whole batch.
+    fn call_batch(&mut self, method: &str, params: Vec<Value>) -> Result<Vec<Result<Value>>> {
+        if params.is_empty() {
+            return Ok(vec![]);
+        }
+        let calls: Vec<Value> = params
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| json!({"jsonrpc": "2.0", "id": i, "method": method, "params": p}))
+            .collect();
+        let count = calls.len();
+        let body = self.send(method, &Value::Array(calls))?;
+        let Value::Array(responses) = body else {
+            bail!("{method} batch response is not an array");
+        };
+        let mut out: Vec<Option<Result<Value>>> = (0..count).map(|_| None).collect();
+        for response in &responses {
+            if let Some(slot) = response.get("id").and_then(Value::as_u64).and_then(|i| out.get_mut(i as usize)) {
+                *slot = Some(rpc_result(method, response));
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(anyhow::anyhow!("{method} batch response lacks this call"))))
+            .collect())
+    }
+
+    /// Posts one JSON-RPC body (a call or a batch) and returns the parsed
+    /// response, retrying transient failures when enabled.
+    fn send(&mut self, method: &str, body: &Value) -> Result<Value> {
         let mut wait = FIRST_RETRY;
         loop {
-            let result = self.call_once(method, &params);
+            let result = self.send_once(method, body);
             let (Err(e), Some(max)) = (&result, self.max_retry) else { return result };
             if !is_transient(e) {
                 return result;
@@ -352,14 +433,11 @@ impl Client {
         }
     }
 
-    fn call_once(&mut self, method: &str, params: &Value) -> Result<Value> {
+    fn send_once(&mut self, method: &str, body: &Value) -> Result<Value> {
         if let Some(last) = self.last_request {
             thread::sleep(MIN_INTERVAL.saturating_sub(last.elapsed()));
         }
-        let mut request = self
-            .http
-            .post(RPC_URL)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+        let mut request = self.http.post(RPC_URL).json(body);
         if let Some(token) = &self.token {
             request = request.header("X-Fdb-User-Token", token);
         }
@@ -377,19 +455,11 @@ impl Client {
             self.state.record_lockout(now(), &format!("HTTP 429 on {method}"))?;
             return Err(RateLimited { method: method.to_string() }.into());
         }
-        let body: Value = response
+        response
             .error_for_status()
             .with_context(|| format!("{method} request failed"))?
             .json()
-            .with_context(|| format!("{method} returned invalid JSON"))?;
-
-        // JSON-RPC errors arrive with HTTP 200, so the status code alone says nothing.
-        if let Some(error) = body.get("error") {
-            bail!("factordb rejected {method}: {error}");
-        }
-        body.get("result")
-            .cloned()
-            .with_context(|| format!("{method} response has no result"))
+            .with_context(|| format!("{method} returned invalid JSON"))
     }
 
     pub fn quota(&mut self) -> Result<Quota> {
@@ -512,6 +582,64 @@ impl Client {
             bail!("factordb did not accept the certificate: {response}");
         }
         Ok(response)
+    }
+
+    /// Status-C numbers of exactly `digits` digits, `limit` of them from
+    /// `offset` in factordb's order (by id). Each comes with its id and
+    /// value, so nothing more needs looking up before it is factored.
+    pub fn composites(&mut self, digits: u32, offset: u64, limit: u32) -> Result<Vec<Listed>> {
+        let result = self.call(
+            "list_by_type",
+            json!({"table": "C", "min_digits": digits, "max_digits": digits, "offset": offset, "limit": limit}),
+        )?;
+        Ok(serde_json::from_value::<ListPage>(result).context("unexpected list_by_type response")?.rows)
+    }
+
+    /// How many status-C numbers factordb holds at each length in the range.
+    pub fn composite_counts(&mut self, min_digits: u32, max_digits: u32) -> Result<BTreeMap<u32, u64>> {
+        let result =
+            self.call("digit_distribution", json!({"table": "C", "min_digits": min_digits, "max_digits": max_digits}))?;
+        let rows = serde_json::from_value::<DigitRows>(result).context("unexpected digit_distribution response")?;
+        Ok(rows
+            .rows
+            .into_iter()
+            .filter(|r| (min_digits..=max_digits).contains(&r.a))
+            .map(|r| (r.a, r.c.max(0) as u64))
+            .collect())
+    }
+
+    /// The current status of each number, in one request.
+    pub fn statuses(&mut self, ids: &[u64]) -> Result<Vec<Result<String>>> {
+        let params = ids.iter().map(|id| json!({"target": {"id": id}, "detail": 0})).collect();
+        Ok(self
+            .call_batch("get_number", params)?
+            .into_iter()
+            .map(|r| {
+                r.and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_string).context("get_number response has no status"))
+            })
+            .collect())
+    }
+
+    /// Reports several numbers' factors in one request. Each report succeeds
+    /// or fails on its own.
+    pub fn report_many(&mut self, reports: &[(u64, Vec<String>)]) -> Result<Vec<Result<Reported>>> {
+        let credit = self.has_token();
+        let params = reports
+            .iter()
+            .map(|(id, factors)| json!({"target": {"id": id}, "factors": factors, "credit": credit}))
+            .collect();
+        let results = self.call_batch("report_factors", params)?;
+        Ok(results
+            .into_iter()
+            .map(|r| {
+                let response = r?;
+                self.reports += 1;
+                self.created_by_reports +=
+                    response.get("created_ids").and_then(Value::as_array).map_or(0, |ids| ids.len() as u64);
+                let status = response.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
+                Ok(Reported { credited: credited_count(&response), status })
+            })
+            .collect())
     }
 
     /// Returns how many of the factors factordb credited to the account.
@@ -645,6 +773,23 @@ mod tests {
         .unwrap();
         assert!(!info.testable);
         assert_eq!(info.status, "CF");
+    }
+
+    #[test]
+    fn parses_listings_and_counts() {
+        let page: ListPage = serde_json::from_str(
+            r#"{"has_more":true,"rows":[{"digits":20,"fid":1100000015370564904,"preview":"23945668699014818827","tail":"","term":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(page.rows[0].fid, 1_100_000_015_370_564_904);
+        assert_eq!(page.rows[0].preview, "23945668699014818827");
+        assert!(page.rows[0].term.is_empty());
+
+        // A negative count, as factordb has returned, parses and counts as 0.
+        let counts: DigitRows =
+            serde_json::from_str(r#"{"rows":[{"a":20,"c":599,"p":0},{"a":21,"c":-3},{"a":22}]}"#).unwrap();
+        let c: Vec<(u32, i64)> = counts.rows.iter().map(|r| (r.a, r.c)).collect();
+        assert_eq!(c, [(20, 599), (21, -3), (22, 0)]);
     }
 
     #[test]
