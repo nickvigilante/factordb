@@ -353,6 +353,20 @@ impl Db {
         Ok(())
     }
 
+    /// Renews this worker's claim on a number it is about to factor, so a
+    /// number that waited in the local queue is not taken for a dead worker's
+    /// claim. `claimed_ms` is the time the claim was made or last renewed:
+    /// the row still carrying it is what shows the claim is this worker's,
+    /// since cleanup may have cancelled it as stale and another worker
+    /// claimed it again. Returns false if the claim is no longer this one.
+    pub fn renew(&mut self, id: u64, claimed_ms: u64, now_ms: u64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE numbers SET modified = ?3 WHERE id = ?1 AND status = 'queued' AND modified = ?2",
+            params![id as i64, claimed_ms as i64, now_ms as i64],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Releases claims this worker will not finish.
     pub fn cancel(&mut self, ids: impl IntoIterator<Item = u64>, now_ms: u64) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -481,6 +495,25 @@ mod tests {
         finish(&mut db, 1, Status::Flagged, 6);
         assert!(matches!(db.claim(&number(1, 60), true, 7).unwrap(), Claim::Tried(_)));
         assert_eq!(db.claim(&number(1, 60), false, 8).unwrap(), Claim::Claimed);
+    }
+
+    #[test]
+    fn a_renewed_claim_must_still_be_this_workers() {
+        let mut db = temp_db("renew", 10_000_000);
+        // Worker A claims at t=100 and renews at t=200: its claim, so renewed.
+        assert_eq!(db.claim(&number(1, 60), true, 100).unwrap(), Claim::Claimed);
+        assert!(db.renew(1, 100, 200).unwrap());
+        // While A's number waits, cleanup (anyone's) cancels it as stale and
+        // worker B claims it at t=900. A's renewal with its own time fails, and
+        // A's fresh claim attempt sees B's.
+        db.cleanup(900, Duration::from_secs(3600), Duration::from_millis(500)).unwrap();
+        assert_eq!(status_of(&db, 1).as_deref(), Some("cancelled"));
+        assert_eq!(db.claim(&number(1, 60), true, 900).unwrap(), Claim::Claimed);
+        assert!(!db.renew(1, 200, 1000).unwrap());
+        assert_eq!(db.claim(&number(1, 60), true, 1000).unwrap(), Claim::Running);
+        // A finished number is not renewed either.
+        finish(&mut db, 1, Status::NoFactor, 1100);
+        assert!(!db.renew(1, 900, 1200).unwrap());
     }
 
     fn big(s: &str) -> BigUint {

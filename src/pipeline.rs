@@ -6,7 +6,7 @@
 //! queue and send what they find back on a second channel, which the API
 //! thread drains between requests.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,9 +15,10 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use num_bigint::BigUint;
 
-use crate::client::Client;
+use crate::client::{Client, QuotaStop};
 use crate::db::{Claim, Db, Factor, Finished, NewNumber, Status};
 use crate::ecm::Factorization;
+use crate::queue::{self, WorkQueue};
 use crate::state::{CrossCheck, Verdict};
 
 fn now_ms() -> u64 {
@@ -47,7 +48,10 @@ pub struct Settings {
     pub timeout_secs: u64,
     pub digits_min: u32,
     pub digits_max: u32,
+    /// Numbers per listing chunk.
     pub batch: u32,
+    /// Reports per request, at most.
+    pub report_batch: usize,
     pub max_quota: f64,
     pub dry_run: bool,
     /// Recorded with each result, so a number one engine gave up on is still
@@ -71,12 +75,30 @@ pub enum Source {
     Random { limit: Option<u64> },
 }
 
-struct Job {
-    id: u64,
-    n: BigUint,
-    term: String,
-    digits: u32,
+pub(crate) struct Job {
+    pub(crate) id: u64,
+    pub(crate) n: BigUint,
+    pub(crate) term: String,
+    pub(crate) digits: u32,
 }
+
+/// A factored number waiting to be reported with others in one request.
+struct Pending {
+    job: Job,
+    factors: Vec<String>,
+    fully: bool,
+    millis: u64,
+}
+
+/// Reports are sent at least this often, however few are waiting, so a slow
+/// size (70 digits, a result every few seconds) still reports promptly.
+const REPORT_EVERY: Duration = Duration::from_secs(5);
+
+/// How often the quota is checked while numbers are being factored, besides
+/// before each chunk. `quota_status` is exempt from the quota, and at about
+/// 150 reports a minute the processing-time budget fills in under half an
+/// hour, so a check per chunk could overshoot `--max-quota`.
+const QUOTA_EVERY: Duration = Duration::from_secs(15);
 
 struct Done {
     job: Job,
@@ -90,17 +112,37 @@ pub struct Pipeline {
     settings: Settings,
     in_flight: HashSet<u64>,
     last_cleanup: Instant,
+    queue: WorkQueue,
+    pending: Vec<Pending>,
+    last_report: Instant,
+    last_quota: Instant,
+    /// Status-C numbers per digit size, for picking chunk offsets; refetched
+    /// at each cleanup, as the pools shrink.
+    pool_sizes: Option<BTreeMap<u32, u64>>,
 }
 
 impl Pipeline {
     pub fn new(client: Client, db: Db, settings: Settings) -> Result<Self> {
-        let mut pipeline = Self { client, db, settings, in_flight: HashSet::new(), last_cleanup: Instant::now() };
+        let queue = WorkQueue::new(settings.engine_name, settings.timeout_secs);
+        let mut pipeline = Self {
+            client,
+            db,
+            settings,
+            in_flight: HashSet::new(),
+            last_cleanup: Instant::now(),
+            queue,
+            pending: Vec::new(),
+            last_report: Instant::now(),
+            last_quota: Instant::now(),
+            pool_sizes: None,
+        };
         pipeline.cleanup()?;
         Ok(pipeline)
     }
 
     fn cleanup(&mut self) -> Result<()> {
         self.last_cleanup = Instant::now();
+        self.pool_sizes = None;
         let report = self.db.cleanup(now_ms(), self.settings.retain, self.settings.stale_after())?;
         if report.stale + report.expired + report.trimmed > 0 {
             eprintln!(
@@ -152,8 +194,18 @@ impl Pipeline {
         // Closing the queue lets each thread exit after its current number.
         drop(work_tx);
         let drained = match fed {
-            Ok(()) => done_rx.iter().try_for_each(|done| self.finish(done)),
+            Ok(()) => done_rx.iter().try_for_each(|done| self.finish(done)).and_then(|()| self.flush_reports()),
+            // A quota stop leaves room under the budget's cap, so the reports
+            // waiting are sent rather than left for `resubmit`, which the
+            // homelab never runs. After a 429 or another error they stay in
+            // the database as `factored`: sending now would only draw
+            // another 429.
             Err(e) => {
+                if e.is::<QuotaStop>()
+                    && let Err(flush) = self.flush_reports()
+                {
+                    eprintln!("warning: could not send the waiting reports: {flush:#}");
+                }
                 if !self.in_flight.is_empty() {
                     eprintln!("waiting for {} running numbers to stop", self.in_flight.len());
                 }
@@ -163,12 +215,14 @@ impl Pipeline {
         for handle in handles {
             let _ = handle.join();
         }
-        // Numbers whose results were never processed go back to the pool.
-        if !self.in_flight.is_empty() {
-            let ids: Vec<u64> = self.in_flight.drain().collect();
-            if let Err(e) = self.db.cancel(ids, now_ms()) {
-                eprintln!("warning: could not release unfinished claims: {e:#}");
-            }
+        // Numbers whose results were never processed, and those still queued,
+        // go back to the pool.
+        let mut ids: Vec<u64> = self.in_flight.drain().collect();
+        ids.extend(self.queue.drain_ids());
+        if !ids.is_empty()
+            && let Err(e) = self.db.cancel(ids, now_ms())
+        {
+            eprintln!("warning: could not release unfinished claims: {e:#}");
         }
         if let Some(summary) = self.client.usage_summary() {
             eprintln!("{summary}");
@@ -188,39 +242,110 @@ impl Pipeline {
         }
     }
 
+    /// Lists composites in chunks, queues them, and keeps the factoring
+    /// threads fed from the queue, refilling it before it runs dry.
     fn feed_random(&mut self, limit: Option<u64>, work_tx: &Sender<Job>, done_rx: &Receiver<Done>) -> Result<()> {
         let mut digits = self.settings.digits_min;
         let mut dispatched = 0;
+        // Set once the top size yields nothing new; the queue then runs down.
+        let mut exhausted = false;
         loop {
+            if limit.is_some_and(|limit| dispatched >= limit) {
+                return Ok(());
+            }
             self.drain(done_rx)?;
+            if self.last_report.elapsed() >= REPORT_EVERY {
+                self.flush_reports()?;
+            }
             if self.last_cleanup.elapsed() >= CLEANUP_INTERVAL {
                 self.cleanup()?;
             }
-            self.client.ensure_quota(self.settings.max_quota)?;
-            let batch = self.client.random_composites(digits, self.settings.batch)?;
-            let mut queued_any = false;
-            for number in &batch {
-                if limit.is_some_and(|limit| dispatched >= limit) {
-                    return Ok(());
-                }
-                if let Some(job) = self.prepare(number, true)? {
-                    self.dispatch(job, work_tx, done_rx)?;
-                    dispatched += 1;
-                    queued_any = true;
+            let refill = !exhausted && self.queue.needs_refill(self.settings.batch);
+            if refill || self.last_quota.elapsed() >= QUOTA_EVERY {
+                self.last_quota = Instant::now();
+                self.client.ensure_quota(self.settings.max_quota)?;
+            }
+            if refill {
+                // A chunk with nothing new means this size is finished.
+                if self.refill(digits)? == 0 {
+                    if digits >= self.settings.digits_max {
+                        exhausted = true;
+                    } else {
+                        digits += 1;
+                        println!("moving on to {digits}-digit composites");
+                    }
+                    continue;
                 }
             }
-            // A random download keeps returning numbers that were already tried
-            // or are still running, so a batch with nothing new means this size
-            // is finished.
-            if !queued_any {
-                if digits >= self.settings.digits_max {
+            if self.queue.len() == 0 {
+                if exhausted {
                     println!("no composites of {} digits left to work on", self.digits_label());
                     return Ok(());
                 }
-                digits += 1;
-                println!("moving on to {digits}-digit composites");
+                continue;
+            }
+            self.recheck_old()?;
+            if let Some(job) = self.queue.take(&mut self.db, now_ms())? {
+                self.dispatch(job, work_tx, done_rx)?;
+                dispatched += 1;
             }
         }
+    }
+
+    /// Lists the next chunk of `digits`-digit composites and queues the new
+    /// ones. Returns how many were queued.
+    fn refill(&mut self, digits: u32) -> Result<usize> {
+        if self.pool_sizes.is_none() {
+            // Only used to spread offsets, so a failure falls back to offset 0.
+            let sizes = self.client.composite_counts(self.settings.digits_min, self.settings.digits_max);
+            self.pool_sizes = Some(sizes.unwrap_or_else(|e| {
+                eprintln!("warning: could not count composites per size ({e:#}); listing from the start");
+                BTreeMap::new()
+            }));
+        }
+        let pool = self.pool_sizes.as_ref().and_then(|s| s.get(&digits)).copied().unwrap_or(0);
+        let chunk = self.settings.batch;
+        let offset = queue::random_offset(pool, chunk, now_ms() ^ u64::from(std::process::id()));
+        let mut admitted = self.admit(digits, offset)?;
+        // The random part of the pool may hold only numbers tried already,
+        // or the pool shrank under the offset: try the start before giving
+        // up on this size.
+        if admitted.queued == 0 && offset > 0 {
+            admitted = self.admit(digits, 0)?;
+        }
+        for line in &admitted.bad_terms {
+            println!("{line}");
+        }
+        if admitted.claimed_elsewhere + admitted.tried > 0 || admitted.queued > 0 {
+            println!(
+                "queued {} {digits}-digit composites ({} claimed already, {} tried before); {} waiting",
+                admitted.queued,
+                admitted.claimed_elsewhere,
+                admitted.tried,
+                self.queue.len()
+            );
+        }
+        Ok(admitted.queued)
+    }
+
+    fn admit(&mut self, digits: u32, offset: u64) -> Result<queue::Admitted> {
+        let rows = self.client.composites(digits, offset, self.settings.batch)?;
+        self.queue.admit(&mut self.db, rows, &self.in_flight, Instant::now(), now_ms())
+    }
+
+    /// Checks, in one request, whether numbers that waited past
+    /// [`queue::FRESH_FOR`] are still composite, and drops those that are not.
+    fn recheck_old(&mut self) -> Result<()> {
+        let ids = self.queue.due_for_recheck(Instant::now());
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let statuses = self.client.statuses(&ids)?;
+        let gone = self.queue.apply_recheck(&mut self.db, ids.into_iter().zip(statuses).collect(), Instant::now(), now_ms())?;
+        if gone > 0 {
+            println!("dropped {gone} queued numbers factored elsewhere while they waited");
+        }
+        Ok(())
     }
 
     fn digits_label(&self) -> String {
@@ -339,51 +464,76 @@ impl Pipeline {
         let finished = Finished { status, factors: &rows, seconds, cross_check: check.as_ref() };
         self.db.record(job.id, &finished, now_ms())?;
 
-        let reported = !factors.is_empty() && !self.settings.dry_run && !disagreed;
-        let credited = if reported { self.client.report(job.id, &factors)? } else { 0 };
-        if reported {
-            self.db.mark_submitted(job.id, credited, now_ms())?;
-        }
-
         let millis = (seconds * 1000.0).round() as u64;
-        let summary = if factors.is_empty() {
-            format!("no factor in {millis} ms")
-        } else {
-            format!(
-                "{} in {millis} ms: {}{}",
-                if fully { "fully factored" } else { "partly factored" },
-                factors.join(" "),
-                if disagreed {
-                    " (not reported: flagged)".to_string()
-                } else if !reported {
-                    " (not reported: --dry-run)".to_string()
-                } else if self.client.has_token() {
-                    format!(" (reported, {credited} credited)")
-                } else {
-                    " (reported anonymously)".to_string()
-                }
-            )
-        };
-        println!(
-            "{:<5} {}: {summary}",
-            if factors.is_empty() { "none" } else { "found" },
-            label(&job.term, job.digits, job.id)
-        );
+        if !factors.is_empty() && !self.settings.dry_run && !disagreed {
+            // Its line is printed once the report's answer is in.
+            self.pending.push(Pending { job, factors, fully, millis });
+            if self.pending.len() >= self.settings.report_batch.max(1) {
+                self.flush_reports()?;
+            }
+            return Ok(());
+        }
+        let note = if disagreed { "not reported: flagged" } else { "not reported: --dry-run" };
+        print_result(&job, &factors, fully, millis, note);
         Ok(())
     }
+
+    /// Sends the waiting reports in one request and prints their lines. A
+    /// report factordb rejects is left in the database as `factored`, for
+    /// `resubmit`, and the run goes on.
+    fn flush_reports(&mut self) -> Result<()> {
+        self.last_report = Instant::now();
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let reports: Vec<(u64, Vec<String>)> = pending.iter().map(|p| (p.job.id, p.factors.clone())).collect();
+        let results = self.client.report_many(&reports)?;
+        for (p, result) in pending.into_iter().zip(results) {
+            let note = match result {
+                Ok(reported) => {
+                    self.db.mark_submitted(p.job.id, reported.credited, now_ms())?;
+                    if self.client.has_token() {
+                        format!("reported, {} credited", reported.credited)
+                    } else {
+                        "reported anonymously".to_string()
+                    }
+                }
+                Err(e) => {
+                    eprintln!("warning: id {}: {e:#}; kept for resubmit", p.job.id);
+                    "report failed; kept for resubmit".to_string()
+                }
+            };
+            print_result(&p.job, &p.factors, p.fully, p.millis, &note);
+        }
+        Ok(())
+    }
+}
+
+fn print_result(job: &Job, factors: &[String], fully: bool, millis: u64, note: &str) {
+    let summary = if factors.is_empty() {
+        format!("no factor in {millis} ms")
+    } else {
+        format!(
+            "{} in {millis} ms: {} ({note})",
+            if fully { "fully factored" } else { "partly factored" },
+            factors.join(" ")
+        )
+    };
+    println!("{:<5} {}: {summary}", if factors.is_empty() { "none" } else { "found" }, label(&job.term, job.digits, job.id));
 }
 
 /// The value of a term made only of decimal digits. `BigUint`'s own parser
 /// also takes a sign and `_` separators, which factordb never sends for a
 /// plain number, so anything but digits counts as not decimal.
-fn decimal(term: &str) -> Option<BigUint> {
+pub(crate) fn decimal(term: &str) -> Option<BigUint> {
     if term.is_empty() || !term.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     term.parse().ok()
 }
 
-fn label(term: &str, digits: u32, id: u64) -> String {
+pub(crate) fn label(term: &str, digits: u32, id: u64) -> String {
     // By characters, not bytes: a term that failed to parse may not be ASCII.
     let chars: Vec<char> = term.chars().collect();
     let term = if chars.len() <= 20 {
