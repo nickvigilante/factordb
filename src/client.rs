@@ -28,6 +28,55 @@ impl fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
+/// A run stopped because a factordb budget reached `--max-quota`: a pause
+/// until the budget resets, not a failure.
+#[derive(Debug)]
+pub struct QuotaStop {
+    pub budget: &'static str,
+    pub fraction: f64,
+    pub reset_secs: u64,
+}
+
+impl fmt::Display for QuotaStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "factordb {} budget is {:.0}% used; stopping until it resets in {} min",
+            self.budget,
+            self.fraction * 100.0,
+            self.reset_secs.div_ceil(60)
+        )
+    }
+}
+
+impl std::error::Error for QuotaStop {}
+
+/// The first wait after a failed request when retrying. A failed request can
+/// still have cost factordb its full processing time (a 32,000-candidate
+/// `primo_batch` that timed out here spent 74 s of the 800 s budget), so
+/// retries start slow.
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+
+/// The wait before the next retry: double the last, up to `max`.
+fn next_retry(last: Duration, max: Duration) -> Duration {
+    (last * 2).min(max)
+}
+
+/// Whether a failed request may succeed if sent again: a timeout, a dropped
+/// connection or a server error. A 4xx, a 429 or a JSON-RPC error fails the
+/// same way every time.
+fn is_transient(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_timeout()
+                || e.is_connect()
+                || e.is_request()
+                || e.is_body()
+                || e.status().is_some_and(|s| s.is_server_error())
+        })
+    })
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Quota {
     pub ids_used: u64,
@@ -216,6 +265,9 @@ pub struct Client {
     reports: u64,
     /// New numbers factordb said reports created, from `created_ids`.
     created_by_reports: u64,
+    /// The longest wait between retries of a failed request, or `None` to
+    /// return the error at once.
+    max_retry: Option<Duration>,
 }
 
 impl Client {
@@ -237,7 +289,16 @@ impl Client {
             usage: Default::default(),
             reports: 0,
             created_by_reports: 0,
+            max_retry: None,
         })
+    }
+
+    /// Retry requests that fail transiently, waiting 1 min, then 2, 4 and so
+    /// on up to `max` between tries, for as long as it takes. For long-running
+    /// modes, where exiting would only have the supervisor restart the run and
+    /// send the same request at once.
+    pub fn retry_failures(&mut self, max: Duration) {
+        self.max_retry = Some(max);
     }
 
     /// What the reports so far cost factordb, and what every request cost, so
@@ -278,6 +339,20 @@ impl Client {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        let mut wait = FIRST_RETRY;
+        loop {
+            let result = self.call_once(method, &params);
+            let (Err(e), Some(max)) = (&result, self.max_retry) else { return result };
+            if !is_transient(e) {
+                return result;
+            }
+            eprintln!("warning: {e:#}; retrying in {} min", wait.as_secs().div_ceil(60));
+            thread::sleep(wait);
+            wait = next_retry(wait, max);
+        }
+    }
+
+    fn call_once(&mut self, method: &str, params: &Value) -> Result<Value> {
         if let Some(last) = self.last_request {
             thread::sleep(MIN_INTERVAL.saturating_sub(last.elapsed()));
         }
@@ -321,19 +396,38 @@ impl Client {
         Ok(serde_json::from_value(self.call("quota_status", json!({}))?)?)
     }
 
-    /// Fails once any budget is at least `max_fraction` used; otherwise
-    /// returns the quota, so callers can log it.
+    /// Fails with [`QuotaStop`] once any budget is at least `max_fraction`
+    /// used; otherwise returns the quota, so callers can log it.
     pub fn ensure_quota(&mut self, max_fraction: f64) -> Result<Quota> {
         let quota = self.quota()?;
-        let (name, fraction) = quota.tightest();
+        let (budget, fraction) = quota.tightest();
         if fraction >= max_fraction {
-            bail!(
-                "factordb {name} budget is {:.0}% used; stopping until it resets in {} min",
-                fraction * 100.0,
-                quota.reset_secs.div_ceil(60)
-            );
+            return Err(QuotaStop { budget, fraction, reset_secs: quota.reset_secs }.into());
         }
         Ok(quota)
+    }
+
+    /// Like [`Client::ensure_quota`], but sleeps until the budgets reset
+    /// instead of failing.
+    pub fn wait_for_quota(&mut self, max_fraction: f64) -> Result<Quota> {
+        loop {
+            let error = match self.ensure_quota(max_fraction) {
+                Ok(quota) => return Ok(quota),
+                Err(error) => error,
+            };
+            let Some(stop) = error.downcast_ref::<QuotaStop>() else {
+                return Err(error);
+            };
+            // A little past the reset, so the next check sees fresh budgets.
+            let secs = stop.reset_secs + 30;
+            eprintln!(
+                "factordb {} budget is {:.0}% used; waiting {} min for it to reset",
+                stop.budget,
+                stop.fraction * 100.0,
+                secs.div_ceil(60)
+            );
+            thread::sleep(Duration::from_secs(secs));
+        }
     }
 
     /// PRPs that factordb's own N-1, N+1 or combined test may be able to prove.
@@ -447,6 +541,30 @@ mod tests {
         let mut total = usage;
         total.add(odd);
         assert_eq!((total.requests, total.time_ms, total.ids), (2, 20, 2));
+    }
+
+    #[test]
+    fn retries_back_off_to_the_cap() {
+        let max = Duration::from_secs(15 * 60);
+        let mut wait = FIRST_RETRY;
+        let mut minutes = vec![];
+        for _ in 0..7 {
+            minutes.push(wait.as_secs() / 60);
+            wait = next_retry(wait, max);
+        }
+        assert_eq!(minutes, [1, 2, 4, 8, 15, 15, 15]);
+    }
+
+    #[test]
+    fn only_transport_failures_are_transient() {
+        assert!(!is_transient(&anyhow::anyhow!("factordb rejected report_factors: bad id")));
+        assert!(!is_transient(&RateLimited { method: "download".into() }.into()));
+        let stop: anyhow::Error = QuotaStop { budget: "processing time", fraction: 0.9, reset_secs: 61 }.into();
+        assert!(!is_transient(&stop));
+        assert_eq!(stop.to_string(), "factordb processing time budget is 90% used; stopping until it resets in 2 min");
+        // A refused connection, with context on top as `call` adds it.
+        let refused = Http::new().get("http://127.0.0.1:1/").send().context("download request failed").unwrap_err();
+        assert!(is_transient(&refused));
     }
 
     #[test]

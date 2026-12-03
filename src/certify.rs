@@ -205,6 +205,11 @@ fn attempt(client: &mut Client, settings: &Settings, candidate: &UncertifiedPrp,
         return Ok(());
     }
     let n = BigUint::parse_bytes(candidate.hex.as_bytes(), 16).with_context(|| format!("{label}: unreadable value"))?;
+    // Wait out a spent budget now, while waiting costs no work, rather than
+    // only after the proof.
+    if !settings.dry_run {
+        client.wait_for_quota(settings.max_quota)?;
+    }
     let dir = work_dir(&settings.work_dir, candidate.fid);
     let start = Instant::now();
     match certify(settings.generator, &settings.program, &n, &dir, settings.timeout)? {
@@ -213,13 +218,15 @@ fn attempt(client: &mut Client, settings: &Settings, candidate: &UncertifiedPrp,
                 println!("certified {label} in {} (not uploaded: --dry-run; kept in {})", elapsed(start), dir.display());
                 return Ok(());
             }
+            // The proof took minutes: if a budget filled up meanwhile, wait for
+            // it to reset rather than stop and lose the certificate.
+            client.wait_for_quota(settings.max_quota)?;
             // Someone else may have certified it while this one ran.
             let status = client.status(candidate.fid)?;
             if status != "PRP" {
                 tally.skipped += 1;
                 println!("certified {label} in {}, but it is now {status}; not uploaded", elapsed(start));
             } else {
-                client.ensure_quota(settings.max_quota)?;
                 client.upload_certificate(&text)?;
                 tally.uploaded += 1;
                 println!("certified {label} in {} and uploaded ({} kB)", elapsed(start), text.len() / 1000);
