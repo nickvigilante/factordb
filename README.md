@@ -162,8 +162,24 @@ factordb is a free service, and its [limits page](https://factordb.com/limits.ph
 
 - Requests are sequential and at least 0.5 s apart; in practice ECM time spaces them far more widely.
 - Every run calls `quota_status` first and before each batch, and stops once any 30-minute budget reaches `--max-quota`.
+  `certify` instead waits for the budgets to reset, before each number and again before uploading its certificate, so a proof is never thrown away.
 - An HTTP 429 writes `lockout.json` to the state directory and exits with status 2. Later runs refuse to start for an hour, the length of factordb's own block, unless given `--force`.
+- `forever` and `certify` retry a request that timed out, lost its connection or got a server error, waiting 1 minute, then 2, 4 and 8, then every 15 minutes until it succeeds.
+  A failed request can still have cost factordb its full processing time, and exiting would only have a supervisor such as Kubernetes restart the run and send it again at once.
+  Other modes, and errors a retry cannot fix (a 4xx, or a request factordb rejects), exit with status 1.
 - Requests carry the user agent `factordb-worker/<version> (+https://github.com/nickvigilante/factordb)`.
+
+### Exit status
+
+A supervisor can treat statuses 3 and 4 as success, since they are deliberate stops, and still alert on 1.
+
+| Status | Meaning                                                     |
+| ------ | ----------------------------------------------------------- |
+| 0      | Finished.                                                   |
+| 1      | Failed.                                                     |
+| 2      | factordb answered HTTP 429; runs are blocked for an hour.   |
+| 3      | Stopped because a factordb budget reached `--max-quota`.    |
+| 4      | Did not start because of an earlier HTTP 429 (see 2).       |
 
 ## Credit
 

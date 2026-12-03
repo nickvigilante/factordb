@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
-use client::{Client, RateLimited};
+use client::{Client, QuotaStop, RateLimited};
 use hybrid::Method;
 use pipeline::{Engine, Pipeline, Settings, Source};
 use state::{now, State};
@@ -29,7 +29,13 @@ use state::{now, State};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Factor composites from factordb.com with GMP-ECM and a quadratic sieve, and report the factors found"
+    about = "Factor composites from factordb.com with GMP-ECM and a quadratic sieve, and report the factors found",
+    after_help = "Exit status:\n  \
+        0  finished\n  \
+        1  failed\n  \
+        2  factordb answered HTTP 429; runs are blocked for an hour\n  \
+        3  stopped because a factordb budget reached --max-quota\n  \
+        4  did not start because of an earlier HTTP 429 (see 2)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -192,19 +198,42 @@ enum Mode {
     },
 }
 
+/// A run that did not start because of an earlier HTTP 429.
+#[derive(Debug)]
+struct LockedOut(String);
+
+impl std::fmt::Display for LockedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LockedOut {}
+
+/// The exit status for a run's result, as listed in `--help`. Stops that
+/// were meant (a budget, a lockout) get their own codes, so a supervisor can
+/// treat them as success without also hiding real failures.
+fn exit_code(result: &Result<()>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.is::<RateLimited>() => 2,
+        Err(e) if e.is::<QuotaStop>() => 3,
+        Err(e) if e.is::<LockedOut>() => 4,
+        Err(_) => 1,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) if e.is::<RateLimited>() => {
-            eprintln!("error: {e}. Further runs are blocked for an hour; pass --force to override.");
-            ExitCode::from(2)
-        }
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            ExitCode::FAILURE
-        }
+    let result = run(&cli);
+    let code = exit_code(&result);
+    match (&result, code) {
+        (Ok(()), _) => {}
+        (Err(e), 2) => eprintln!("error: {e}. Further runs are blocked for an hour; pass --force to override."),
+        (Err(e), 3) => eprintln!("{e}"),
+        (Err(e), _) => eprintln!("error: {e:#}"),
     }
+    ExitCode::from(code)
 }
 
 fn run(cli: &Cli) -> Result<()> {
@@ -226,12 +255,13 @@ fn run(cli: &Cli) -> Result<()> {
         if cli.force {
             eprintln!("warning: ignoring the lockout from {reason} because of --force");
         } else {
-            bail!(
+            return Err(LockedOut(format!(
                 "factordb refused a request ({reason}); runs are blocked for another {} min. \
                  Pass --force to override, or delete {}",
                 secs.div_ceil(60),
                 state.dir().join("lockout.json").display()
-            );
+            ))
+            .into());
         }
     }
 
@@ -298,8 +328,19 @@ fn run(cli: &Cli) -> Result<()> {
             account.login.as_deref().unwrap_or("(no login name returned)")
         );
     }
+    // Long-running modes usually run under a supervisor that restarts them on
+    // exit, which would resend a failing request straight away; they wait
+    // and retry instead. certify also waits out a spent budget rather than
+    // stop, before each number and before each upload.
+    if matches!(cli.mode, Mode::Forever | Mode::Certify { .. }) {
+        client.retry_failures(Duration::from_secs(15 * 60));
+    }
     // The caps depend on the token, so log them: they bound the run's speed.
-    eprintln!("quota: {}", client.ensure_quota(cli.max_quota)?.describe());
+    let quota = match cli.mode {
+        Mode::Certify { .. } => client.quota()?,
+        _ => client.ensure_quota(cli.max_quota)?,
+    };
+    eprintln!("quota: {}", quota.describe());
 
     let source = match &cli.mode {
         Mode::Prove { count, max_digits } => {
@@ -505,6 +546,19 @@ impl std::fmt::Display for DigitRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn stops_on_purpose_have_their_own_exit_codes() {
+        let quota = || QuotaStop { budget: "processing time", fraction: 0.8, reset_secs: 60 };
+        assert_eq!(exit_code(&Ok(())), 0);
+        assert_eq!(exit_code(&Err(anyhow::anyhow!("connection reset"))), 1);
+        assert_eq!(exit_code(&Err(RateLimited { method: "download".into() }.into())), 2);
+        assert_eq!(exit_code(&Err(quota().into())), 3);
+        assert_eq!(exit_code(&Err(LockedOut("blocked".into()).into())), 4);
+        // Context added on the way up does not hide the reason.
+        assert_eq!(exit_code(&Err(anyhow::Error::from(quota())).context("certify")), 3);
+    }
 
     #[test]
     fn cli_definition_is_valid() {
