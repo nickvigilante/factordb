@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use num_bigint::BigUint;
@@ -105,10 +105,48 @@ fn check_primo_candidate(text: &str, n: &BigUint) -> Result<()> {
     bail!("the certificate has no [Candidate] N= line")
 }
 
-/// The directory a number's attempt works in.
-pub fn work_dir(base: &Path, id: u64) -> PathBuf {
-    base.join(id.to_string())
+/// The directory one attempt works in, named for the number plus a suffix of
+/// its own: replicas can share `base` and, rarely, pick the same number, and
+/// two `ecpp` runs in one directory would overwrite each other's files.
+fn work_dir(base: &Path, id: u64) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    base.join(format!("{id}-{:x}", nanos ^ u128::from(std::process::id())))
 }
+
+/// Removes attempt directories under `base` whose newest file is older than
+/// `age`, returning how many went. Directories are kept when an attempt fails
+/// (for its log) or with --dry-run (for the certificate), and left behind
+/// when a run is killed mid-proof; nothing else removes them.
+///
+/// Other replicas may share `base`, so age is the only safe test of a
+/// directory being abandoned: `age` must exceed the per-number timeout, which
+/// bounds how long a live attempt can go without finishing.
+fn remove_stale(base: &Path, age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(base) else { return 0 };
+    let cutoff = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if newest_change(&dir).is_some_and(|t| t < cutoff) && fs::remove_dir_all(&dir).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The latest modification time of `dir` and the files directly in it.
+fn newest_change(dir: &Path) -> Option<SystemTime> {
+    let own = fs::metadata(dir).and_then(|m| m.modified()).ok()?;
+    let files = fs::read_dir(dir).ok()?.flatten().filter_map(|e| e.metadata().and_then(|m| m.modified()).ok());
+    Some(files.fold(own, SystemTime::max))
+}
+
+/// How long abandoned attempt directories are kept past the per-number
+/// timeout: a day to read a failed attempt's log.
+const KEEP_FAILED: Duration = Duration::from_secs(24 * 3600);
 
 /// For a log line: how long an attempt took.
 pub fn elapsed(start: Instant) -> String {
@@ -169,6 +207,13 @@ pub fn run(client: &mut Client, settings: &Settings) -> Result<()> {
     let mut tried = HashSet::new();
     let mut tally = Tally::default();
     while (tried.len() as u64) < settings.count {
+        // At every refetch, not only at startup: a long run leaves failed
+        // attempts behind too.
+        let removed = remove_stale(&settings.work_dir, settings.timeout + KEEP_FAILED);
+        if removed > 0 {
+            let plural = if removed == 1 { "y" } else { "ies" };
+            eprintln!("removed {removed} attempt director{plural} untouched for a day past --max-hours");
+        }
         let remaining = settings.count - tried.len() as u64;
         let pool_size = remaining.saturating_mul(10).clamp(20, MAX_POOL) as u32;
         let pool = client.uncertified_prps(settings.min_digits, pool_size)?;
@@ -249,8 +294,8 @@ fn attempt(client: &mut Client, settings: &Settings, candidate: &UncertifiedPrp,
 /// A Fisher-Yates shuffle seeded from the clock: enough to spread workers
 /// apart, and no new dependency.
 fn shuffle<T>(items: &mut [T]) {
-    let mut state = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let mut state = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
         | 1;
     for i in (1..items.len()).rev() {
@@ -297,6 +342,44 @@ mod tests {
         // Fewer untried than the limit: all of them; none untried: nothing.
         assert_eq!(pick((1..=4).map(prp).collect(), &tried, 5).len(), 1);
         assert!(pick((1..=3).map(prp).collect(), &tried, 5).is_empty());
+    }
+
+    #[test]
+    fn attempts_at_the_same_number_get_their_own_directories() {
+        let base = Path::new("/state/certify");
+        let (a, b) = (work_dir(base, 42), work_dir(base, 42));
+        assert_ne!(a, b);
+        assert!(a.starts_with(base) && a.file_name().unwrap().to_str().unwrap().starts_with("42-"));
+    }
+
+    #[test]
+    fn removes_only_directories_untouched_for_longer_than_the_age() {
+        let base = std::env::temp_dir().join(format!("factordb-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let three_days_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        // name, file time, directory time
+        let cases = [
+            ("abandoned", three_days_ago, three_days_ago),
+            ("fresh", SystemTime::now(), SystemTime::now()),
+            // A live ecpp writing a new file into an old directory.
+            ("still-writing", SystemTime::now(), three_days_ago),
+        ];
+        for (name, file_time, dir_time) in cases {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let file = fs::File::create(dir.join("ecpp.log")).unwrap();
+            file.set_modified(file_time).unwrap();
+            fs::File::open(&dir).unwrap().set_modified(dir_time).unwrap();
+        }
+        // A stray file in the base is not an attempt and is left alone.
+        fs::write(base.join("note"), "").unwrap();
+
+        assert_eq!(remove_stale(&base, Duration::from_secs(26 * 3600)), 1);
+        assert!(!base.join("abandoned").exists());
+        assert!(base.join("fresh").exists() && base.join("still-writing").exists() && base.join("note").exists());
+        // A missing base is nothing to clean.
+        assert_eq!(remove_stale(&base.join("missing"), Duration::ZERO), 0);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

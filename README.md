@@ -136,6 +136,10 @@ The default of 1500 digits is above the range others are working, where a 1369-d
 `ecpp` needs about 1 GB of memory, and the [Dockerfile](Dockerfile) builds it in; elsewhere, build CM from its signed release and pass its path with `--program` if it is not on `PATH`.
 `--generator` picks the program, and CM is the only one so far.
 
+Each attempt works in its own directory under `certify/` in the state directory, so replicas can share one state directory, even when two pick the same number.
+A directory is removed when its certificate is uploaded or the attempt times out, and kept when `ecpp` fails (for its log), with `--dry-run` (for the certificate), or when the run is killed mid-proof.
+Kept directories are removed once nothing in them has changed for a day past `--max-hours`; a live attempt never goes that long, so a run never removes another replica's work.
+
 Each `ecpp` uses one core and only a handful of API calls per number, so certificates scale with machines in a way factoring does not: every worker shares the account's request limits, but `certify` barely touches them.
 The published image is multi-arch (amd64 and arm64), so spare arm64 boards such as Raspberry Pis with at least 4 GB of memory can run it, one replica per spare core with a 2 GiB memory limit each.
 
