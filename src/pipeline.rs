@@ -262,10 +262,15 @@ impl Pipeline {
     fn prepare(&mut self, expr: &str, skip_exhausted: bool) -> Result<Option<Job>> {
         let info = self.client.number(expr)?;
         let id = info.id();
+        // Parsed before claiming, so a bad term is skipped without a database
+        // row and without ending the run.
+        let n = decimal(&info.term);
         let skip_reason = if info.status != "C" {
             Some(format!("status is {}, not C", info.status))
         } else if info.decimal_omitted {
             Some("factordb did not return its decimal expansion".to_string())
+        } else if n.is_none() {
+            Some("not a decimal term".to_string())
         } else if self.in_flight.contains(&id) {
             Some("already being factored".to_string())
         } else {
@@ -286,7 +291,7 @@ impl Pipeline {
             println!("skip  {}: {reason}", label(&info.term, info.digits, id));
             return Ok(None);
         }
-        let n = info.term.parse().context("factordb returned a non-decimal term")?;
+        let n = n.expect("a term that does not parse is skipped above");
         Ok(Some(Job { id, n, term: info.term, digits: info.digits }))
     }
 
@@ -368,11 +373,25 @@ impl Pipeline {
     }
 }
 
+/// The value of a term made only of decimal digits. `BigUint`'s own parser
+/// also takes a sign and `_` separators, which factordb never sends for a
+/// plain number, so anything but digits counts as not decimal.
+fn decimal(term: &str) -> Option<BigUint> {
+    if term.is_empty() || !term.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    term.parse().ok()
+}
+
 fn label(term: &str, digits: u32, id: u64) -> String {
-    let term = if term.len() <= 20 {
+    // By characters, not bytes: a term that failed to parse may not be ASCII.
+    let chars: Vec<char> = term.chars().collect();
+    let term = if chars.len() <= 20 {
         term.to_string()
     } else {
-        format!("{}...{}", &term[..8], &term[term.len() - 8..])
+        let head: String = chars[..8].iter().collect();
+        let tail: String = chars[chars.len() - 8..].iter().collect();
+        format!("{head}...{tail}")
     };
     format!("{term} ({digits} digits, id {id})")
 }
@@ -388,5 +407,15 @@ mod tests {
             label("1685893296508404504278958026900035216204249557900904371785789603253067", 70, 9),
             "16858932...03253067 (70 digits, id 9)"
         );
+        // Non-ASCII terms are cut at characters, without panicking.
+        assert_eq!(label(&"é".repeat(30), 70, 9), "éééééééé...éééééééé (70 digits, id 9)");
+    }
+
+    #[test]
+    fn only_plain_digits_are_a_decimal_term() {
+        assert_eq!(decimal("1234567"), Some(BigUint::from(1_234_567u32)));
+        for bad in ["", "12_34", "+12", "2^127-1", "12 34", "١٢٣"] {
+            assert_eq!(decimal(bad), None, "{bad:?}");
+        }
     }
 }
