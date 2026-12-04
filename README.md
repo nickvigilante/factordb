@@ -142,6 +142,9 @@ Each attempt works in its own directory under `certify/` in the state directory,
 A directory is removed when its certificate is uploaded or the attempt times out, and kept when `ecpp` fails (for its log), with `--dry-run` (for the certificate), or when the run is killed mid-proof.
 Kept directories are removed once nothing in them has changed for a day past `--max-hours`; a live attempt never goes that long, so a run never removes another replica's work.
 
+`--max-hours` caps each `ecpp` as a CPU-time limit (`RLIMIT_CPU`), so the kernel stops it without a signal from the worker; on the Raspberry Pi kernels AppArmor refuses a container's signals to its own children.
+Since `ecpp` uses one core, its CPU time matches the clock unless other work starves it; a minute past `--max-hours` on the clock the worker also tries to stop it, and where that is refused it waits for the limit.
+
 Each `ecpp` uses one core and only a handful of API calls per number, so certificates scale with machines in a way factoring does not: every worker shares the account's request limits, but `certify` barely touches them.
 The published image is multi-arch (amd64 and arm64), so spare arm64 boards such as Raspberry Pis with at least 4 GB of memory can run it, one replica per spare core with a 2 GiB memory limit each.
 
