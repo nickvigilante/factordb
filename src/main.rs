@@ -333,6 +333,14 @@ fn run(cli: &Cli) -> Result<()> {
         }
     };
     let mut client = Client::new(state.clone(), token)?;
+    // Long-running modes usually run under a supervisor that restarts them on
+    // exit, which would resend a failing request straight away; they wait
+    // and retry instead. certify also waits out a spent budget rather than
+    // stop, before each number and before each upload. Set before whoami, the
+    // first request, so an outage at startup is waited out too.
+    if matches!(cli.mode, Mode::Forever | Mode::Certify { .. }) {
+        client.retry_failures(Duration::from_secs(15 * 60));
+    }
     // Checked up front because a report's `credited` count is 0 for most finds
     // (see the README), so it cannot reveal a token factordb does not recognise.
     if let Some(account) = client.whoami()? {
@@ -343,13 +351,6 @@ fn run(cli: &Cli) -> Result<()> {
             "reporting as factordb user {}",
             account.login.as_deref().unwrap_or("(no login name returned)")
         );
-    }
-    // Long-running modes usually run under a supervisor that restarts them on
-    // exit, which would resend a failing request straight away; they wait
-    // and retry instead. certify also waits out a spent budget rather than
-    // stop, before each number and before each upload.
-    if matches!(cli.mode, Mode::Forever | Mode::Certify { .. }) {
-        client.retry_failures(Duration::from_secs(15 * 60));
     }
     // The caps depend on the token, so log them: they bound the run's speed.
     let quota = match cli.mode {
