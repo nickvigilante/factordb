@@ -53,6 +53,8 @@ pub struct Settings {
     /// Reports per request, at most.
     pub report_batch: usize,
     pub max_quota: f64,
+    /// At `max_quota`, wait for the budgets to reset instead of stopping.
+    pub wait_for_quota: bool,
     pub dry_run: bool,
     /// Recorded with each result, so a number one engine gave up on is still
     /// tried by another.
@@ -263,7 +265,7 @@ impl Pipeline {
             let refill = !exhausted && self.queue.needs_refill(self.settings.batch);
             if refill || self.last_quota.elapsed() >= QUOTA_EVERY {
                 self.last_quota = Instant::now();
-                self.client.ensure_quota(self.settings.max_quota)?;
+                self.check_quota(done_rx)?;
             }
             if refill {
                 // A chunk with nothing new means this size is finished.
@@ -374,6 +376,27 @@ impl Pipeline {
                 Err(TrySendError::Disconnected(_)) => bail!("every factoring thread stopped"),
             }
         }
+    }
+
+    /// Fails with [`QuotaStop`] once a budget reaches `--max-quota`, or with
+    /// `--wait-for-quota` waits for the budgets to reset. Before waiting, the
+    /// numbers already handed to the factoring threads finish and their
+    /// reports go out, while the window still has room; numbers left in the
+    /// queue are claimed again when taken if their claims lapse meanwhile.
+    fn check_quota(&mut self, done_rx: &Receiver<Done>) -> Result<()> {
+        let Err(error) = self.client.ensure_quota(self.settings.max_quota) else {
+            return Ok(());
+        };
+        if !self.settings.wait_for_quota || !error.is::<QuotaStop>() {
+            return Err(error);
+        }
+        while !self.in_flight.is_empty() {
+            let done = done_rx.recv().context("every factoring thread stopped")?;
+            self.finish(done)?;
+        }
+        self.flush_reports()?;
+        self.client.wait_for_quota(self.settings.max_quota)?;
+        Ok(())
     }
 
     fn drain(&mut self, done_rx: &Receiver<Done>) -> Result<()> {
