@@ -8,8 +8,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -58,7 +60,8 @@ fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Res
     let log = fs::File::create(&log_path).with_context(|| format!("could not create {}", log_path.display()))?;
     // -c checks the certificate before it is uploaded: cheap next to proving
     // it, and it keeps broken certificates off factordb's verifier.
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("-n")
         .arg(n.to_string())
         .arg("-f")
@@ -66,15 +69,25 @@ fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Res
         .arg("-c")
         .stdin(Stdio::null())
         .stdout(log.try_clone().with_context(|| format!("could not reopen {}", log_path.display()))?)
-        .stderr(log)
-        .spawn()
-        .with_context(|| format!("could not start {}", program.display()))?;
+        .stderr(log);
+    let cpu_limit = limit_cpu(&mut command, timeout);
+    let start = Instant::now();
+    let mut child = command.spawn().with_context(|| format!("could not start {}", program.display()))?;
     let waiting = || format!("could not wait for {}", program.display());
-    let Some(status) = child.wait_timeout(timeout).with_context(waiting)? else {
-        child.kill().with_context(|| format!("could not stop {}", program.display()))?;
-        child.wait().with_context(waiting)?;
-        return Ok(Outcome::TimedOut);
+    // ecpp is single-threaded, so its CPU time never runs ahead of the clock
+    // and the CPU limit ends it first unless other work starves it of a core.
+    let status = match child.wait_timeout(timeout + KILL_GRACE).with_context(waiting)? {
+        Some(status) => status,
+        None => {
+            if let Err(e) = child.kill() {
+                eprintln!("could not stop {} ({e}); waiting for its CPU limit", program.display());
+            }
+            child.wait().with_context(waiting)?
+        }
     };
+    if hit_cpu_limit(status, start.elapsed(), cpu_limit) {
+        return Ok(Outcome::TimedOut);
+    }
     let primo = cert.with_extension("primo");
     if !status.success() || !primo.is_file() {
         let tail = fs::read_to_string(&log_path).unwrap_or_default();
@@ -85,6 +98,35 @@ fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Res
     let text = fs::read_to_string(&primo).with_context(|| format!("could not read {}", primo.display()))?;
     check_primo_candidate(&text, n)?;
     Ok(Outcome::Certificate(text))
+}
+
+/// How long past its timeout a starved prover runs before it is killed.
+const KILL_GRACE: Duration = Duration::from_secs(60);
+
+/// Caps the command's CPU time at `limit`, rounded down to whole seconds
+/// (at least one), and returns the cap. The kernel kills a process that
+/// reaches its limit, which needs no signal from this one: on the Raspberry
+/// Pi kernels, AppArmor refuses a container's signals to its own children, so
+/// `Child::kill` fails there with EPERM.
+fn limit_cpu(command: &mut Command, limit: Duration) -> Duration {
+    let secs = limit.as_secs().max(1);
+    let rlimit = libc::rlimit { rlim_cur: secs as libc::rlim_t, rlim_max: secs as libc::rlim_t };
+    // SAFETY: the closure runs in the forked child before exec and only calls
+    // setrlimit, which is async-signal-safe and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setrlimit(libc::RLIMIT_CPU, &rlimit) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        });
+    }
+    Duration::from_secs(secs)
+}
+
+/// Whether the prover was stopped for running too long: killed by the CPU
+/// limit (SIGKILL on Linux, SIGXCPU on macOS) or by `KILL_GRACE`'s SIGKILL.
+/// The clock check keeps an early SIGKILL, such as the OOM killer's, a
+/// failure: a single-threaded process can't use `limit` of CPU any sooner.
+fn hit_cpu_limit(status: ExitStatus, elapsed: Duration, limit: Duration) -> bool {
+    matches!(status.signal(), Some(libc::SIGKILL | libc::SIGXCPU)) && elapsed >= limit
 }
 
 /// Guards against uploading a certificate for the wrong number: Primo files
@@ -389,5 +431,33 @@ mod tests {
         let result = certify(Generator::Cm, Path::new("/nonexistent/ecpp"), &BigUint::from(7u32), &dir, Duration::from_secs(5));
         assert!(result.is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cpu_limit_stops_a_prover_without_a_signal_from_us() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("factordb-cpu-limit-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let program = base.join("spin");
+        fs::write(&program, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let result = certify(Generator::Cm, &program, &BigUint::from(7u32), &base.join("attempt"), Duration::from_secs(1));
+        assert_eq!(result.unwrap(), Outcome::TimedOut);
+        // Well inside KILL_GRACE, so the kernel stopped it, not child.kill().
+        assert!(start.elapsed() < Duration::from_secs(30), "took {:?}", start.elapsed());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_a_kill_after_the_limit_counts_as_a_timeout() {
+        let limit = Duration::from_secs(10);
+        let killed = ExitStatus::from_raw(libc::SIGKILL);
+        assert!(hit_cpu_limit(killed, Duration::from_secs(10), limit));
+        assert!(hit_cpu_limit(ExitStatus::from_raw(libc::SIGXCPU), Duration::from_secs(11), limit));
+        assert!(!hit_cpu_limit(killed, Duration::from_secs(3), limit));
+        assert!(!hit_cpu_limit(ExitStatus::from_raw(libc::SIGSEGV), Duration::from_secs(11), limit));
+        assert!(!hit_cpu_limit(ExitStatus::from_raw(1 << 8), Duration::from_secs(11), limit));
     }
 }

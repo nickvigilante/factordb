@@ -281,6 +281,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossbeam-channel",
+ "libc",
  "num-bigint",
  "num-integer",
  "num-traits",

@@ -10,6 +10,7 @@ repository = "https://github.com/nickvigilante/factordb"
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
+libc = "0.2.191"
 num-bigint = "0.5.1"
 num-integer = "0.1.47"
 num-traits = "0.2.19"
