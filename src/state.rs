@@ -73,10 +73,11 @@ impl State {
 
     /// Seconds left in the lockout and the reason it started, if one is active.
     pub fn lockout_remaining(&self, now: u64) -> Result<Option<(u64, String)>> {
-        let text = match fs::read_to_string(self.dir.join(LOCKOUT_FILE)) {
+        let path = self.dir.join(LOCKOUT_FILE);
+        let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
         };
         let lockout: Lockout = serde_json::from_str(&text).context("lockout.json is corrupt")?;
         let until = lockout.at + LOCKOUT_SECS;
@@ -85,16 +86,19 @@ impl State {
 
     pub fn record_lockout(&self, now: u64, reason: &str) -> Result<()> {
         let lockout = Lockout { at: now, reason: reason.to_string() };
-        fs::write(self.dir.join(LOCKOUT_FILE), serde_json::to_string_pretty(&lockout)?)?;
+        let path = self.dir.join(LOCKOUT_FILE);
+        fs::write(&path, serde_json::to_string_pretty(&lockout)?).with_context(|| format!("could not write {}", path.display()))?;
         Ok(())
     }
 
     pub fn log_event(&self, event: &serde_json::Value) -> Result<()> {
+        let path = self.dir.join(PRIMALITY_FILE);
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.dir.join(PRIMALITY_FILE))?;
-        writeln!(file, "{event}")?;
+            .open(&path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        writeln!(file, "{event}").with_context(|| format!("could not write {}", path.display()))?;
         Ok(())
     }
 }

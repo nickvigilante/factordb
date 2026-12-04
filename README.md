@@ -179,7 +179,8 @@ factordb is a free service, and its [limits page](https://factordb.com/limits.ph
 - An HTTP 429 writes `lockout.json` to the state directory and exits with status 2. Later runs refuse to start for an hour, the length of factordb's own block, unless given `--force`.
 - `forever` and `certify` retry a request that timed out, lost its connection or got a server error, waiting 1 minute, then 2, 4 and 8, then every 15 minutes until it succeeds.
   A failed request can still have cost factordb its full processing time, and exiting would only have a supervisor such as Kubernetes restart the run and send it again at once.
-  Other modes, and errors a retry cannot fix (a 4xx, or a request factordb rejects), exit with status 1.
+  A `405 Not Allowed` counts as a server error: factordb's front end answers with it for a few minutes while the site is down.
+  Other modes, and errors a retry cannot fix (any other 4xx, or a request factordb rejects), exit with status 1.
 - Requests carry the user agent `factordb-worker/<version> (+https://github.com/nickvigilante/factordb)`.
 
 ### Exit status

@@ -64,8 +64,8 @@ fn next_retry(last: Duration, max: Duration) -> Duration {
 }
 
 /// Whether a failed request may succeed if sent again: a timeout, a dropped
-/// connection or a server error. A 4xx, a 429 or a JSON-RPC error fails the
-/// same way every time.
+/// connection, a server error or a 405 (see `transient_status`). Any other
+/// 4xx, a 429 or a JSON-RPC error fails the same way every time.
 fn is_transient(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
@@ -73,9 +73,16 @@ fn is_transient(error: &anyhow::Error) -> bool {
                 || e.is_connect()
                 || e.is_request()
                 || e.is_body()
-                || e.status().is_some_and(|s| s.is_server_error())
+                || e.status().is_some_and(transient_status)
         })
     })
+}
+
+/// A 5xx, or a 405: factordb's front end briefly answers POSTs with `405 Not
+/// Allowed` while the site is down (four times on 2026-12-03, each over by
+/// the next run), and the RPC itself never sends one.
+fn transient_status(status: StatusCode) -> bool {
+    status.is_server_error() || status == StatusCode::METHOD_NOT_ALLOWED
 }
 
 #[derive(Debug, Deserialize)]
@@ -658,6 +665,16 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_server_errors_and_405_only() {
+        for status in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(transient_status(status), "{status}");
+        }
+        for status in [StatusCode::BAD_REQUEST, StatusCode::FORBIDDEN, StatusCode::NOT_FOUND, StatusCode::TOO_MANY_REQUESTS] {
+            assert!(!transient_status(status), "{status}");
+        }
+    }
 
     #[test]
     fn parses_the_resources_header() {
