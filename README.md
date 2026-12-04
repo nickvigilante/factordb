@@ -39,6 +39,7 @@ cargo build --release
 | `--batch` | `200` | Composites listed per request, with their ids and values, and queued; the next chunk is fetched when under a quarter is left. At most 1000. |
 | `--report-batch` | `1` | Reports sent per request, as one JSON-RPC batch. Waiting reports also go out every 5 seconds. Opt-in, since factordb does not say whether each call in a batch counts against its rate limit; `5` was tested without a 429. |
 | `--max-quota` | `0.8` | Stop when any factordb budget is at least this fraction used. |
+| `--wait-for-quota` | off | With `forever` or `count`, wait for the budgets to reset at `--max-quota` instead of stopping. |
 | `--ecm` | `ecm` | Path to the GMP-ECM binary. |
 | `--state-dir` | `~/.local/state/factordb` | Where the lockout file and results database live (`$XDG_STATE_HOME/factordb` if set). |
 | `--max-db-mb` | `256` | Size limit for the results database (see [Results database](#results-database)). |
@@ -176,6 +177,7 @@ factordb is a free service, and its [limits page](https://factordb.com/limits.ph
 - Requests are sequential and at least 0.5 s apart; in practice ECM time spaces them far more widely.
 - Every run calls `quota_status` first, before each chunk and every 15 seconds while factoring (the call itself is exempt from the quota), and stops once any 30-minute budget reaches `--max-quota`, sending any reports still waiting first.
   `certify` instead waits for the budgets to reset, before each number and again before uploading its certificate, so a proof is never thrown away.
+  `--wait-for-quota` makes `forever` and `count` wait too: the numbers already with the factoring threads finish, their reports go out, and the run sleeps until 30 seconds past the reset, so a run under a scheduler doesn't sit idle until its next start.
 - An HTTP 429 writes `lockout.json` to the state directory and exits with status 2. Later runs refuse to start for an hour, the length of factordb's own block, unless given `--force`.
 - `forever` and `certify` retry a request that timed out, lost its connection or got a server error, waiting 1 minute, then 2, 4 and 8, then every 15 minutes until it succeeds.
   A failed request can still have cost factordb its full processing time, and exiting would only have a supervisor such as Kubernetes restart the run and send it again at once.

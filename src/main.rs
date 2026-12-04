@@ -103,6 +103,12 @@ struct Cli {
     #[arg(long, default_value_t = 0.8, global = true)]
     max_quota: f64,
 
+    /// With `forever` or `count`, wait for the budgets to reset at
+    /// `--max-quota` instead of stopping, so a run under a scheduler resumes
+    /// as soon as the window resets rather than at its next start.
+    #[arg(long, global = true)]
+    wait_for_quota: bool,
+
     /// Path to the GMP-ECM binary.
     #[arg(long, default_value = "ecm", global = true)]
     ecm: PathBuf,
@@ -348,6 +354,7 @@ fn run(cli: &Cli) -> Result<()> {
     // The caps depend on the token, so log them: they bound the run's speed.
     let quota = match cli.mode {
         Mode::Certify { .. } => client.quota()?,
+        Mode::Forever | Mode::Count { .. } if cli.wait_for_quota => client.wait_for_quota(cli.max_quota)?,
         _ => client.ensure_quota(cli.max_quota)?,
     };
     eprintln!("quota: {}", quota.describe());
@@ -392,6 +399,7 @@ fn run(cli: &Cli) -> Result<()> {
         batch: cli.batch,
         report_batch: cli.report_batch as usize,
         max_quota: cli.max_quota,
+        wait_for_quota: cli.wait_for_quota,
         dry_run: cli.dry_run,
         engine_name: cli.engine.name(),
         retain: Duration::from_secs_f64(cli.retain_hours.max(0.0) * 3600.0),
@@ -583,6 +591,10 @@ mod tests {
         for bad in ["nan", "inf", "-0.1", "11"] {
             assert!(Cli::try_parse_from(["factordb", "stats", "--ecm-fraction", bad]).is_err(), "{bad}");
         }
+        let wait = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.wait_for_quota).map_err(|e| e.kind());
+        assert_eq!(wait(&["factordb", "forever"]), Ok(false));
+        assert_eq!(wait(&["factordb", "forever", "--wait-for-quota"]), Ok(true));
+        assert_eq!(wait(&["factordb", "--wait-for-quota", "forever"]), Ok(true));
     }
 
     #[test]
