@@ -55,7 +55,7 @@ pub fn certify(generator: Generator, program: &Path, n: &BigUint, dir: &Path, ti
 fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Result<Outcome> {
     let cert = dir.join("cert");
     let log_path = dir.join("ecpp.log");
-    let log = fs::File::create(&log_path)?;
+    let log = fs::File::create(&log_path).with_context(|| format!("could not create {}", log_path.display()))?;
     // -c checks the certificate before it is uploaded: cheap next to proving
     // it, and it keeps broken certificates off factordb's verifier.
     let mut child = Command::new(program)
@@ -65,13 +65,14 @@ fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Res
         .arg(&cert)
         .arg("-c")
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
+        .stdout(log.try_clone().with_context(|| format!("could not reopen {}", log_path.display()))?)
         .stderr(log)
         .spawn()
         .with_context(|| format!("could not start {}", program.display()))?;
-    let Some(status) = child.wait_timeout(timeout)? else {
-        child.kill()?;
-        child.wait()?;
+    let waiting = || format!("could not wait for {}", program.display());
+    let Some(status) = child.wait_timeout(timeout).with_context(waiting)? else {
+        child.kill().with_context(|| format!("could not stop {}", program.display()))?;
+        child.wait().with_context(waiting)?;
         return Ok(Outcome::TimedOut);
     };
     let primo = cert.with_extension("primo");
@@ -81,7 +82,7 @@ fn certify_cm(program: &Path, n: &BigUint, dir: &Path, timeout: Duration) -> Res
         let tail: Vec<&str> = tail.into_iter().rev().collect();
         return Ok(Outcome::Failed(format!("{} exited with {status}: {}", program.display(), tail.join(" | "))));
     }
-    let text = fs::read_to_string(&primo)?;
+    let text = fs::read_to_string(&primo).with_context(|| format!("could not read {}", primo.display()))?;
     check_primo_candidate(&text, n)?;
     Ok(Outcome::Certificate(text))
 }
